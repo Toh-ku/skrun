@@ -1,0 +1,25 @@
+# Architecture Decision Records (ADR)
+
+本目录记录 `skrun` 在架构设计、协议契约、安全模型与技术选型上的关键决策，确保团队成员与 AI Coding Agent 在演进过程中保持上下文一致。
+
+## 决策索引
+
+| 编号 | 标题 | 状态 | 日期 |
+| :--- | :--- | :--- | :--- |
+| [ADR-0001](./0001-oci-container-runtime-and-pluggable-backend.md) | 采用 Go + OCI 容器引擎与可插拔 RuntimeBackend（含温池复用） | Accepted | 2026-12-19 |
+| [ADR-0002](./0002-dual-track-workflow-and-mcp-exposure.md) | 双轨暴露策略：统一 MCP 网关 + CLI 与 SKILL.md 工作流保留 | Accepted | 2026-12-19 |
+| [ADR-0003](./0003-zero-copy-data-plane-and-sandbox-security.md) | 零拷贝大文件数据面与默认最小权限沙箱安全模型 | Accepted | 2026-12-19 |
+| [ADR-0004](./0004-oci-registry-and-git-tap-distribution.md) | 复用 OCI 镜像仓库与 GitHub Tap 索引的零成本分发体系 | Accepted | 2026-12-19 |
+
+## 状态说明
+
+- **Proposed**：提案讨论中，尚未合入实施。
+- **Accepted**：已确认采纳，代码实现必须遵循。
+- **Deprecated**：已过时，不再推荐但尚未被替代。
+- **Superseded by ADR-XXXX**：已被更新的决策替代（保留原文件作为历史审计记录）。
+
+## 如何新增一条 ADR
+
+1. 复制 [template.md](./template.md) 为 `docs/adr/NNNN-short-kebab-title.md`（四位递增编号）。
+2. 填写背景、备选方案对比、最终决策与正反面影响。
+3. 更新本文件的「决策索引」表格，并随 PR 一同提交。
