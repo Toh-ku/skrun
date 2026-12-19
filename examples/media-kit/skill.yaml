@@ -1,0 +1,58 @@
+name: media-kit
+version: 1.0.0
+description: Containerized FFmpeg & ffprobe toolkit for local video inspection and GIF conversion.
+image: jrottenberg/ffmpeg:6-alpine
+mode: command
+
+permissions:
+  network: none
+  workspace: rw
+  memory_mb: 512
+  cpus: 2.0
+
+tools:
+  - name: probe_video
+    description: Inspect video resolution, duration, and stream metadata using ffprobe.
+    inputs:
+      input:
+        type: file
+        access: ro
+        required: true
+        description: Relative path to the input video file inside workspace.
+    command:
+      - ffprobe
+      - -v
+      - quiet
+      - -print_format
+      - json
+      - -show_format
+      - -show_streams
+      - /workspace/{{.input}}
+
+  - name: to_gif
+    description: Convert a video clip into an optimized GIF.
+    inputs:
+      input:
+        type: file
+        access: ro
+        required: true
+        description: Relative path to the input video file.
+      output:
+        type: file
+        access: rw
+        required: true
+        description: Relative path for the output GIF file.
+      duration:
+        type: integer
+        default: 10
+        description: Clip duration in seconds.
+    command:
+      - ffmpeg
+      - -y
+      - -t
+      - "{{.duration}}"
+      - -i
+      - /workspace/{{.input}}
+      - -vf
+      - fps=12,scale=800:-1:flags=lanczos
+      - /workspace/{{.output}}
