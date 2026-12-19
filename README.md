@@ -1,0 +1,108 @@
+# skrun
+
+**Containerized Agent Skill Runtime & Unified MCP Gateway in Go.**
+
+`skrun` 是一个基于 Go 的容器化 Agent Skill 运行时与统一网关：让 Skill 开发者把「运行环境 + 工具方法 + `SKILL.md` 工作流」打包为标准 OCI 镜像；让使用者只需安装这一个单二进制工具，就能在**免配本地依赖、零拷贝处理大文件、默认安全沙箱隔离**的前提下，一键把任意 Skill 接入 AI Agent（Claude Code / Cursor / Codex / Gemini CLI）或命令行使用。
+
+---
+
+## 为什么做 skrun？
+
+随着 `SKILL.md` 成为跨 AI 编程助手的通用标准，实际落地时存在三个高频痛点：
+
+1. **环境配置地狱**：许多强力 Skill 依赖特定版本的 Python、Node、Playwright、FFmpeg 或安全扫描工具，用户不想为了试用一个 Skill 污染宿主机环境。
+2. **安全裸奔**：第三方 Skill 里的脚本直接在宿主机运行，存在读取 `~/.ssh` / `.env` 密钥、越权改文件或数据外传的供应链风险。
+3. **接入与工作流割裂**：传统 MCP 需逐个配置客户端 JSON 且容易丢失 `SKILL.md` 的工作流经验；不同 AI 客户端的 Skill 目录（`.claude/skills/`、`.cursor/skills/`、`.agents/skills/`）彼此割裂。
+
+## 核心特性
+
+- **零依赖安装与复用**：复用 OCI 容器镜像（Docker / Podman / OrbStack / Colima），支持「命令模板零代码改造」与「标准 MCP stdio 透传」两种容器接入模式。
+- **工作流 0 损失**：`skrun install` 时自动同步 `SKILL.md` 到本机 AI 客户端目录，并通过统一 MCP 网关的 `Resources / Prompts` 渐进式披露工作流。
+- **容器温池（Warm Pool）**：容器按需冷启并在空闲 TTL（默认 5 分钟）内保活复用，连续多步调用毫秒级响应，空闲自动销毁。
+- **大文件零拷贝**：控制面仅传相对路径引用，数据面本地通过受控 `Bind Mount` 直接读写 `/workspace`，严禁 Base64 传大文件，Go 侧强制拦截 `../` 路径穿越与软链逃逸。
+- **默认最小权限沙箱**：默认 `network: none` 断网运行、只读/受限目录挂载、`CapDrop: ALL`、内存/CPU 限额、按 Skill 隔离的密钥托管（Secret Broker）以及纯 Go SQLite 全链路调用审计。
+- **可插拔运行时架构**：通过 `RuntimeBackend` 接口解耦底层引擎，MVP 默认对接本地容器引擎，后续平滑扩展远端 Docker 。
+
+---
+
+## 系统架构
+
+```text
+[AI Agents: Claude Code / Cursor / Codex] ──(统一 MCP 网关 + SKILL.md)──┐
+                                                                        ▼
+[开发者终端: skrun run / skrun ui] ─────────────────────────────► [skrun Go 核心]
+                                                                    ├── internal/spec      (skill.yaml 解析与权限校验)
+                                                                    ├── internal/gateway   (MCP Tools/Resources 聚合)
+                                                                    ├── internal/runtime   (Docker SDK 温池 + 路径防线 + 沙箱策略)
+                                                                    ├── internal/secret    (按 Skill 隔离的密钥托管)
+                                                                    └── internal/audit     (SQLite 调用审计日志)
+                                                                        │
+                             ┌──────────────────────────────────────────┴──────────────────────────────────────────┐
+                             ▼ 控制面: Docker Socket (Exec / Attach)                                               ▼ 数据面: Bind Mount
+                   [Skill 隔离容器实例群]  ◄─────────────────────────── /workspace (零拷贝 :ro/:rw) ──────────────► [宿主机授权工作区]
+               (Playwright / FFmpeg / Semgrep)
+```
+
+更多架构权衡与演进决策请查看 [docs/adr/README.md](./docs/adr/README.md)。
+
+---
+
+## 快速开始（规划体验）
+
+```bash
+# 1. 从源码构建
+go build -o bin/skrun ./cmd/skrun
+
+# 2. 检查本机容器引擎与 AI 客户端环境
+skrun doctor
+
+# 3. 一次性接入 AI 客户端（注册唯一 MCP 网关）
+skrun client connect claude-code
+
+# 4. 安装示例 Skill（展示权限清单并确认，同步 SKILL.md）
+skrun install media-kit
+
+# 5. 在 AI 中自然语言调用，或直接通过 CLI 运行
+skrun run media-kit probe_video --input demo.mp4
+
+# 6. 查看本地调用审计日志
+skrun audit
+```
+
+---
+
+## 项目目录结构
+
+```text
+skrun/
+├── cmd/skrun/             # CLI 入口（后续集成 cobra + bubbletea TUI）
+├── internal/
+│   ├── spec/              # skill.yaml 契约模型、默认值与合法性校验
+│   ├── runtime/           # RuntimeBackend 接口、容器温池、沙箱策略与路径穿越防线
+│   ├── gateway/           # 统一 MCP 网关（Tools / Resources / Prompts 聚合）
+│   ├── registry/          # Git Tap 索引拉取与多客户端 SKILL.md 同步
+│   ├── secret/            # Secret Broker（本地加密密钥库与按 Skill 隔离注入）
+│   └── audit/             # 全链路调用审计日志（纯 Go SQLite）
+├── examples/              # 官方示例 Skill（如 media-kit）
+├── docs/adr/              # 架构决策记录（Architecture Decision Records）
+├── AGENTS.md              # AI 协作工程规范与安全红线
+└── CONTRIBUTING.md        # 贡献指南
+```
+
+---
+
+## Roadmap
+
+- [x] 项目初始化、核心包接口设计、路径安全校验与 ADR 决策文档体系
+- [ ] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + CLI (`install` / `run` / `doctor`)
+- [ ] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`）+ 多客户端 `SKILL.md` 自动同步 + SQLite 审计日志
+- [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板
+- [ ] **v0.4.0**：`RemoteBackend`（远端 Docker 支持）
+
+---
+
+## 参与贡献与开源协议
+
+欢迎通过 Issue 与 Pull Request 参与贡献，详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+
+本项目基于 [MIT License](./LICENSE) 开源。
