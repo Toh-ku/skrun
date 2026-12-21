@@ -48,13 +48,15 @@ type fakeDockerClient struct {
 	pullDelay  time.Duration
 
 	containers    map[string]*fakeContainerState
+	networks      map[string]network.Summary
 	listedOrphans []types.Container
 	removedIDs    []string
 	stoppedIDs    []string
 
-	createSeq int64
-	execSeq   int64
-	execs     map[string]fakeExecRecord
+	createSeq        int64
+	execSeq          int64
+	execs            map[string]fakeExecRecord
+	networkCreateErr error
 
 	execHandler   func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
 	attachHandler func(containerID string, opts container.AttachOptions, stdin io.Reader, stdout, stderr io.Writer)
@@ -73,6 +75,7 @@ func newFakeDockerClient() *fakeDockerClient {
 		},
 		images:     make(map[string]types.ImageInspect),
 		containers: make(map[string]*fakeContainerState),
+		networks:   make(map[string]network.Summary),
 		execs:      make(map[string]fakeExecRecord),
 	}
 }
@@ -310,6 +313,44 @@ func (f *fakeDockerClient) ContainerList(ctx context.Context, options container.
 	out := make([]types.Container, len(f.listedOrphans))
 	copy(out, f.listedOrphans)
 	return out, nil
+}
+
+func (f *fakeDockerClient) NetworkList(ctx context.Context, options network.ListOptions) ([]network.Summary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]network.Summary, 0, len(f.networks))
+	for _, n := range f.networks {
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (f *fakeDockerClient) NetworkCreate(ctx context.Context, name string, options network.CreateOptions) (network.CreateResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.networkCreateErr != nil {
+		return network.CreateResponse{}, f.networkCreateErr
+	}
+	id := "net-" + name
+	f.networks[name] = network.Summary{
+		ID:       id,
+		Name:     name,
+		Driver:   options.Driver,
+		Internal: options.Internal,
+		Labels:   options.Labels,
+	}
+	return network.CreateResponse{ID: id}, nil
+}
+
+func (f *fakeDockerClient) NetworkRemove(ctx context.Context, networkID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for name, n := range f.networks {
+		if n.ID == networkID || name == networkID {
+			delete(f.networks, name)
+		}
+	}
+	return nil
 }
 
 func (f *fakeDockerClient) Close() error {
@@ -572,9 +613,9 @@ func TestDockerBackend_WorkspaceSwitchAndCrashRecovery(t *testing.T) {
 }
 
 func TestDockerBackend_FailClosedAndTimeouts(t *testing.T) {
-	t.Run("network allowlist fails closed until proxy is configured", func(t *testing.T) {
+	t.Run("network allowlist fails closed when proxy is disabled", func(t *testing.T) {
 		fake := newFakeDockerClient()
-		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false), WithEgressProxy(false))
 		defer backend.Close()
 
 		allowlistSkill, err := spec.Parse([]byte(`

@@ -66,18 +66,32 @@ func (b *DockerBackend) OpenStdioSession(ctx context.Context, skill *spec.SkillS
 		return nil, err
 	}
 
-	env := filterAllowedSecrets(skill, req.Secrets)
-	cfg, hostCfg, err := buildMCPStdioSandboxConfigs(skill, imageRef, absWorkspace, env)
+	allowlist, err := b.prepareAllowlistBinding(ctx, skill)
 	if err != nil {
 		return nil, err
 	}
 
+	env := filterAllowedSecrets(skill, req.Secrets)
+	cfg, hostCfg, err := buildMCPStdioSandboxConfigs(skill, imageRef, absWorkspace, env, allowlist)
+	if err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
+		return nil, err
+	}
+
 	if err := b.ensureImage(ctx, imageRef, skill.Digest); err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
 		return nil, err
 	}
 
 	created, err := b.cli.ContainerCreate(ctx, cfg, hostCfg, nil, nil, "")
 	if err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
 		return nil, fmt.Errorf("create mcp-stdio container for skill %q: %w", skill.Name, err)
 	}
 
@@ -88,20 +102,32 @@ func (b *DockerBackend) OpenStdioSession(ctx context.Context, skill *spec.SkillS
 		Stderr: true,
 	})
 	if err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
 		_ = b.cli.ContainerRemove(context.Background(), created.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 		return nil, fmt.Errorf("attach mcp-stdio container for skill %q: %w", skill.Name, err)
 	}
 
 	if err := b.cli.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
 		hijacked.Close()
 		_ = b.cli.ContainerRemove(context.Background(), created.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 		return nil, fmt.Errorf("start mcp-stdio container for skill %q: %w", skill.Name, err)
+	}
+
+	var proxyUser string
+	if allowlist != nil {
+		proxyUser = allowlist.proxyUser
 	}
 
 	stdoutReader, stdoutWriter := io.Pipe()
 	sess := &dockerStdioSession{
 		backend:     b,
 		containerID: created.ID,
+		proxyUser:   proxyUser,
 		hijacked:    hijacked,
 		stdin:       &hijackedStdinWriter{hijacked: hijacked},
 		stdoutR:     stdoutReader,
@@ -126,6 +152,7 @@ func (b *DockerBackend) OpenStdioSession(ctx context.Context, skill *spec.SkillS
 type dockerStdioSession struct {
 	backend     *DockerBackend
 	containerID string
+	proxyUser   string
 	hijacked    types.HijackedResponse
 
 	stdin     io.WriteCloser
@@ -170,6 +197,7 @@ func (s *dockerStdioSession) closeWithContext(ctx context.Context) error {
 		delete(s.backend.stdioSessions, s)
 		s.backend.mu.Unlock()
 
+		s.backend.unregisterProxyUser(s.proxyUser)
 		_ = s.hijacked.CloseWrite()
 		s.hijacked.Close()
 		_ = s.stdoutR.Close()

@@ -16,6 +16,7 @@ import (
 	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/runtime/egress"
 	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
@@ -714,5 +715,29 @@ tools:
 	}
 	if len(backend.lastReq.Secrets) != 0 {
 		t.Errorf("expected zero secrets after revoke+delete, got %#v", backend.lastReq.Secrets)
+	}
+}
+
+func TestCLI_EgressBlockEventAuditing(t *testing.T) {
+	a, stdout, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
+	handler := a.egressBlockAuditHandler(audit.CallerMCPStdio)
+
+	handler(egress.BlockEvent{
+		Timestamp:  time.Now().UTC(),
+		SkillName:  "github-mcp",
+		TargetHost: "evil.example.com",
+		TargetPort: 443,
+		Reason:     "outbound domain denied by allowlist: evil.example.com",
+	})
+
+	if code := a.run(context.Background(), []string{"audit", "--skill", "github-mcp", "--status", "blocked", "--json"}); code != 0 {
+		t.Fatalf("audit query failed: %s", stderr.String())
+	}
+	var recs []audit.Record
+	if err := json.Unmarshal(stdout.Bytes(), &recs); err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 blocked egress audit record, err=%v recs=%+v", err, recs)
+	}
+	if recs[0].ToolName != "egress_proxy" || recs[0].ExitCode != 403 || !strings.Contains(recs[0].ArgsJSON, "evil.example.com") {
+		t.Errorf("unexpected egress audit record: %+v", recs[0])
 	}
 }

@@ -21,7 +21,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a := &app{
+	var a *app
+	a = &app{
 		stdin:  os.Stdin,
 		stdout: os.Stdout,
 		stderr: os.Stderr,
@@ -29,13 +30,18 @@ func main() {
 			return registry.NewManager()
 		},
 		newBackend: func() (cliBackend, error) {
-			return runtime.NewDockerBackend()
+			return runtime.NewDockerBackend(
+				runtime.WithEgressBlockHandler(a.egressBlockAuditHandler(audit.CallerCLI)),
+			)
 		},
 		newServeBackend: func(idleTTL time.Duration) (cliBackend, error) {
-			if idleTTL > 0 {
-				return runtime.NewDockerBackend(runtime.WithIdleTTL(idleTTL))
+			opts := []runtime.DockerOption{
+				runtime.WithEgressBlockHandler(a.egressBlockAuditHandler(audit.CallerMCPStdio)),
 			}
-			return runtime.NewDockerBackend()
+			if idleTTL > 0 {
+				opts = append(opts, runtime.WithIdleTTL(idleTTL))
+			}
+			return runtime.NewDockerBackend(opts...)
 		},
 		newAuditLogger: func() (cliAuditLogger, error) {
 			return audit.NewSQLiteLogger()

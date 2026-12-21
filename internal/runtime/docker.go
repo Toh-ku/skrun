@@ -19,6 +19,7 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/tohku/skrun/internal/runtime/egress"
 	"github.com/tohku/skrun/internal/spec"
 )
 
@@ -39,6 +40,9 @@ type dockerClient interface {
 	ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error
 	ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error
 	ContainerList(ctx context.Context, options container.ListOptions) ([]types.Container, error)
+	NetworkList(ctx context.Context, options network.ListOptions) ([]network.Summary, error)
+	NetworkCreate(ctx context.Context, name string, options network.CreateOptions) (network.CreateResponse, error)
+	NetworkRemove(ctx context.Context, networkID string) error
 	Close() error
 }
 
@@ -75,6 +79,8 @@ type poolEntry struct {
 	containerID string
 	fingerprint string
 	workingDir  string
+	proxyUser   string
+	proxyEnv    []string
 
 	ready   chan struct{} // closed once initial creation completes
 	initErr error
@@ -91,6 +97,14 @@ type DockerBackend struct {
 	idleTTL        time.Duration
 	autoPull       bool
 	cleanupOnStart bool
+
+	egressEnabled     bool
+	egressListenAddr  string
+	egressGatewayHost string
+	egressOnBlock     func(egress.BlockEvent)
+	egressStarter     egressProxyStarter
+	egressMu          sync.Mutex
+	egressProxy       *egress.Proxy
 
 	cleanupOnce sync.Once
 
@@ -119,12 +133,15 @@ func NewDockerBackend(opts ...DockerOption) (*DockerBackend, error) {
 
 func newDockerBackendWithClient(cli dockerClient, opts ...DockerOption) *DockerBackend {
 	b := &DockerBackend{
-		cli:            cli,
-		idleTTL:        DefaultWarmPoolTTL,
-		autoPull:       true,
-		cleanupOnStart: true,
-		pool:           make(map[string]*poolEntry),
-		stdioSessions:  make(map[*dockerStdioSession]struct{}),
+		cli:               cli,
+		idleTTL:           DefaultWarmPoolTTL,
+		autoPull:          true,
+		cleanupOnStart:    true,
+		egressEnabled:     true,
+		egressListenAddr:  DefaultProxyListenAddr,
+		egressGatewayHost: DefaultProxyGatewayHost,
+		pool:              make(map[string]*poolEntry),
+		stdioSessions:     make(map[*dockerStdioSession]struct{}),
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -260,12 +277,20 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 	}
 	defer b.releaseWarmContainer(entry)
 
+	execEnv := filterAllowedSecrets(skill, req.Secrets)
+	if len(entry.proxyEnv) > 0 {
+		merged := make([]string, 0, len(entry.proxyEnv)+len(execEnv))
+		merged = append(merged, entry.proxyEnv...)
+		merged = append(merged, execEnv...)
+		execEnv = merged
+	}
+
 	stdout, stderr, exitCode, err := b.execInContainer(
 		execCtx,
 		entry.containerID,
 		entry.workingDir,
 		resolved.Command,
-		filterAllowedSecrets(skill, req.Secrets),
+		execEnv,
 	)
 	if err != nil {
 		return nil, err
@@ -316,6 +341,7 @@ func (b *DockerBackend) Close() error {
 	}
 	for _, entry := range entries {
 		<-entry.ready
+		b.unregisterProxyUser(entry.proxyUser)
 		if entry.containerID != "" {
 			if err := b.stopAndRemoveContainer(cleanupCtx, entry.containerID); err != nil && firstErr == nil {
 				firstErr = err
@@ -323,6 +349,9 @@ func (b *DockerBackend) Close() error {
 		}
 	}
 
+	if err := b.closeEgressProxy(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	if err := b.cli.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -408,16 +437,21 @@ func (b *DockerBackend) acquireWarmContainer(ctx context.Context, skill *spec.Sk
 
 		if staleToDestroy != nil {
 			<-staleToDestroy.ready
+			b.unregisterProxyUser(staleToDestroy.proxyUser)
 			if staleToDestroy.containerID != "" {
 				_ = b.stopAndRemoveContainer(ctx, staleToDestroy.containerID)
 			}
 		}
 
-		cid, workDir, createErr := b.startSandboxContainer(ctx, skill, imageRef, absWorkspace)
+		cid, workDir, allowlist, createErr := b.startSandboxContainer(ctx, skill, imageRef, absWorkspace)
 
 		b.mu.Lock()
 		created.containerID = cid
 		created.workingDir = workDir
+		if allowlist != nil {
+			created.proxyUser = allowlist.proxyUser
+			created.proxyEnv = allowlist.proxyEnv
+		}
 		created.initErr = createErr
 		if createErr != nil {
 			created.evicted = true
@@ -434,6 +468,7 @@ func (b *DockerBackend) acquireWarmContainer(ctx context.Context, skill *spec.Sk
 			return nil, createErr
 		}
 		if isClosed {
+			b.unregisterProxyUser(created.proxyUser)
 			_ = b.stopAndRemoveContainer(context.Background(), cid)
 			b.releaseWarmContainer(created)
 			return nil, errors.New("docker runtime backend closed during container startup")
@@ -445,13 +480,17 @@ func (b *DockerBackend) acquireWarmContainer(ctx context.Context, skill *spec.Sk
 }
 
 func (b *DockerBackend) releaseWarmContainer(entry *poolEntry) {
-	var destroyID string
+	var (
+		destroyID string
+		proxyUser string
+	)
 
 	b.mu.Lock()
 	entry.inUse--
 	if entry.inUse == 0 {
 		if entry.evicted || b.closed {
 			destroyID = entry.containerID
+			proxyUser = entry.proxyUser
 		} else {
 			ttl := b.idleTTL
 			if entry.timer != nil {
@@ -464,6 +503,9 @@ func (b *DockerBackend) releaseWarmContainer(entry *poolEntry) {
 	}
 	b.mu.Unlock()
 
+	if proxyUser != "" {
+		b.unregisterProxyUser(proxyUser)
+	}
 	if destroyID != "" {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -482,8 +524,10 @@ func (b *DockerBackend) onIdleTimeout(entry *poolEntry) {
 		delete(b.pool, entry.skillName)
 	}
 	cid := entry.containerID
+	proxyUser := entry.proxyUser
 	b.mu.Unlock()
 
+	b.unregisterProxyUser(proxyUser)
 	if cid != "" {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -511,27 +555,44 @@ func (b *DockerBackend) isContainerRunning(ctx context.Context, containerID stri
 	return info.State.Running
 }
 
-func (b *DockerBackend) startSandboxContainer(ctx context.Context, skill *spec.SkillSpec, imageRef, absWorkspace string) (string, string, error) {
-	cfg, hostCfg, err := buildSandboxConfigs(skill, imageRef, absWorkspace)
+func (b *DockerBackend) startSandboxContainer(ctx context.Context, skill *spec.SkillSpec, imageRef, absWorkspace string) (string, string, *allowlistBinding, error) {
+	allowlist, err := b.prepareAllowlistBinding(ctx, skill)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
+	}
+
+	cfg, hostCfg, err := buildSandboxConfigs(skill, imageRef, absWorkspace, allowlist)
+	if err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
+		return "", "", nil, err
 	}
 
 	if err := b.ensureImage(ctx, imageRef, skill.Digest); err != nil {
-		return "", "", err
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
+		return "", "", nil, err
 	}
 
 	created, err := b.cli.ContainerCreate(ctx, cfg, hostCfg, nil, nil, "")
 	if err != nil {
-		return "", "", fmt.Errorf("create sandbox container for skill %q: %w", skill.Name, err)
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
+		return "", "", nil, fmt.Errorf("create sandbox container for skill %q: %w", skill.Name, err)
 	}
 
 	if err := b.cli.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+		if allowlist != nil {
+			b.unregisterProxyUser(allowlist.proxyUser)
+		}
 		_ = b.cli.ContainerRemove(context.Background(), created.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
-		return "", "", fmt.Errorf("start sandbox container for skill %q: %w", skill.Name, err)
+		return "", "", nil, fmt.Errorf("start sandbox container for skill %q: %w", skill.Name, err)
 	}
 
-	return created.ID, cfg.WorkingDir, nil
+	return created.ID, cfg.WorkingDir, allowlist, nil
 }
 
 func (b *DockerBackend) ensureImage(ctx context.Context, imageRef, expectedDigest string) error {
