@@ -1,0 +1,605 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/errdefs"
+	"github.com/docker/docker/pkg/stdcopy"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+
+	"github.com/tohku/skrun/internal/spec"
+)
+
+type fakeExecRecord struct {
+	containerID string
+	opts        container.ExecOptions
+}
+
+type fakeContainerState struct {
+	id      string
+	running bool
+	cfg     *container.Config
+	hostCfg *container.HostConfig
+}
+
+type fakeDockerClient struct {
+	mu sync.Mutex
+
+	pingErr    error
+	version    types.Version
+	images     map[string]types.ImageInspect
+	pulledRefs []string
+	pullDelay  time.Duration
+
+	containers    map[string]*fakeContainerState
+	listedOrphans []types.Container
+	removedIDs    []string
+	stoppedIDs    []string
+
+	createSeq int64
+	execSeq   int64
+	execs     map[string]fakeExecRecord
+
+	execHandler func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
+	closed      bool
+}
+
+func newFakeDockerClient() *fakeDockerClient {
+	return &fakeDockerClient{
+		version: types.Version{
+			Version:    "29.10.2",
+			APIVersion: "1.57",
+			Os:         "linux",
+			Arch:       "amd64",
+		},
+		images:     make(map[string]types.ImageInspect),
+		containers: make(map[string]*fakeContainerState),
+		execs:      make(map[string]fakeExecRecord),
+	}
+}
+
+func (f *fakeDockerClient) Ping(ctx context.Context) (types.Ping, error) {
+	if f.pingErr != nil {
+		return types.Ping{}, f.pingErr
+	}
+	return types.Ping{APIVersion: f.version.APIVersion}, nil
+}
+
+func (f *fakeDockerClient) ServerVersion(ctx context.Context) (types.Version, error) {
+	if f.pingErr != nil {
+		return types.Version{}, f.pingErr
+	}
+	return f.version, nil
+}
+
+func (f *fakeDockerClient) ImageInspectWithRaw(ctx context.Context, imageID string) (types.ImageInspect, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	img, ok := f.images[imageID]
+	if !ok {
+		return types.ImageInspect{}, nil, errdefs.NotFound(fmt.Errorf("no such image: %s", imageID))
+	}
+	return img, nil, nil
+}
+
+func (f *fakeDockerClient) ImagePull(ctx context.Context, refStr string, options image.PullOptions) (io.ReadCloser, error) {
+	if f.pullDelay > 0 {
+		select {
+		case <-time.After(f.pullDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulledRefs = append(f.pulledRefs, refStr)
+	if _, exists := f.images[refStr]; !exists {
+		digest := ""
+		if idx := strings.Index(refStr, "@"); idx != -1 {
+			digest = refStr
+		}
+		var repoDigests []string
+		if digest != "" {
+			repoDigests = []string{digest}
+		}
+		f.images[refStr] = types.ImageInspect{
+			ID:          "sha256:pulled",
+			RepoDigests: repoDigests,
+		}
+	}
+	return io.NopCloser(strings.NewReader(`{"status":"Pull complete"}`)), nil
+}
+
+func (f *fakeDockerClient) ContainerCreate(
+	ctx context.Context,
+	cfg *container.Config,
+	hostCfg *container.HostConfig,
+	netCfg *network.NetworkingConfig,
+	platform *ocispec.Platform,
+	name string,
+) (container.CreateResponse, error) {
+	id := fmt.Sprintf("ctr-%d", atomic.AddInt64(&f.createSeq, 1))
+	f.mu.Lock()
+	f.containers[id] = &fakeContainerState{
+		id:      id,
+		running: false,
+		cfg:     cfg,
+		hostCfg: hostCfg,
+	}
+	f.mu.Unlock()
+	return container.CreateResponse{ID: id}, nil
+}
+
+func (f *fakeDockerClient) ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.containers[containerID]
+	if !ok {
+		return errdefs.NotFound(fmt.Errorf("no such container: %s", containerID))
+	}
+	st.running = true
+	return nil
+}
+
+func (f *fakeDockerClient) ContainerInspect(ctx context.Context, containerID string) (types.ContainerJSON, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.containers[containerID]
+	if !ok {
+		return types.ContainerJSON{}, errdefs.NotFound(fmt.Errorf("no such container: %s", containerID))
+	}
+	return types.ContainerJSON{
+		ContainerJSONBase: &types.ContainerJSONBase{
+			ID:    containerID,
+			State: &types.ContainerState{Running: st.running},
+		},
+	}, nil
+}
+
+func (f *fakeDockerClient) ContainerExecCreate(ctx context.Context, containerID string, options container.ExecOptions) (types.IDResponse, error) {
+	execID := fmt.Sprintf("exec-%d", atomic.AddInt64(&f.execSeq, 1))
+	f.mu.Lock()
+	f.execs[execID] = fakeExecRecord{
+		containerID: containerID,
+		opts:        options,
+	}
+	f.mu.Unlock()
+	return types.IDResponse{ID: execID}, nil
+}
+
+func (f *fakeDockerClient) ContainerExecAttach(ctx context.Context, execID string, config container.ExecAttachOptions) (types.HijackedResponse, error) {
+	f.mu.Lock()
+	rec, ok := f.execs[execID]
+	handler := f.execHandler
+	f.mu.Unlock()
+	if !ok {
+		return types.HijackedResponse{}, fmt.Errorf("unknown exec %s", execID)
+	}
+
+	stdoutText := "ok-out"
+	stderrText := ""
+	var delay time.Duration
+	if handler != nil {
+		stdoutText, stderrText, _, delay = handler(rec)
+	}
+
+	serverConn, clientConn := net.Pipe()
+	go func() {
+		defer serverConn.Close()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		var muxBuf bytes.Buffer
+		if stdoutText != "" {
+			outW := stdcopy.NewStdWriter(&muxBuf, stdcopy.Stdout)
+			_, _ = outW.Write([]byte(stdoutText))
+		}
+		if stderrText != "" {
+			errW := stdcopy.NewStdWriter(&muxBuf, stdcopy.Stderr)
+			_, _ = errW.Write([]byte(stderrText))
+		}
+		_, _ = serverConn.Write(muxBuf.Bytes())
+	}()
+
+	return types.NewHijackedResponse(clientConn, "application/vnd.docker.multiplexed-stream"), nil
+}
+
+func (f *fakeDockerClient) ContainerExecInspect(ctx context.Context, execID string) (container.ExecInspect, error) {
+	f.mu.Lock()
+	rec := f.execs[execID]
+	handler := f.execHandler
+	f.mu.Unlock()
+
+	code := 0
+	if handler != nil {
+		_, _, code, _ = handler(rec)
+	}
+	return container.ExecInspect{
+		ExecID:      execID,
+		ContainerID: rec.containerID,
+		Running:     false,
+		ExitCode:    code,
+	}, nil
+}
+
+func (f *fakeDockerClient) ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stoppedIDs = append(f.stoppedIDs, containerID)
+	if st, ok := f.containers[containerID]; ok {
+		st.running = false
+	}
+	return nil
+}
+
+func (f *fakeDockerClient) ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removedIDs = append(f.removedIDs, containerID)
+	delete(f.containers, containerID)
+	return nil
+}
+
+func (f *fakeDockerClient) ContainerList(ctx context.Context, options container.ListOptions) ([]types.Container, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]types.Container, len(f.listedOrphans))
+	copy(out, f.listedOrphans)
+	return out, nil
+}
+
+func (f *fakeDockerClient) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func sampleMediaSkill() *spec.SkillSpec {
+	s, err := spec.Parse([]byte(`
+name: media-kit
+version: 1.0.0
+image: jrottenberg/ffmpeg:6-alpine
+permissions:
+  network: none
+  workspace: ro
+  secrets:
+    - MEDIA_API_KEY
+  memory_mb: 256
+  cpus: 1.5
+tools:
+  - name: probe
+    inputs:
+      input:
+        type: file
+        access: ro
+        required: true
+    command:
+      - ffprobe
+      - -i
+      - /workspace/{{.input}}
+`))
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+func TestDockerBackend_SandboxSecurityAndStdCopy(t *testing.T) {
+	fake := newFakeDockerClient()
+	fake.listedOrphans = []types.Container{
+		{ID: "zombie-exited", State: "exited"},
+		{ID: "peer-running", State: "running"},
+	}
+
+	var capturedExec fakeExecRecord
+	fake.execHandler = func(rec fakeExecRecord) (string, string, int, time.Duration) {
+		capturedExec = rec
+		return `{"streams":[]}` + "\n", "ffprobe warning: sample\n", 2, 0
+	}
+
+	backend := newDockerBackendWithClient(fake)
+	defer backend.Close()
+
+	ctx := context.Background()
+	if err := backend.HealthCheck(ctx); err != nil {
+		t.Fatalf("HealthCheck failed: %v", err)
+	}
+	info, err := backend.InspectEngine(ctx)
+	if err != nil {
+		t.Fatalf("InspectEngine failed: %v", err)
+	}
+	if info.OSType != "linux" || info.APIVersion != "1.57" {
+		t.Errorf("unexpected EngineInfo: %+v", info)
+	}
+
+	ws := t.TempDir()
+	skill := sampleMediaSkill()
+
+	res, err := backend.Invoke(ctx, skill, InvokeRequest{
+		ToolName:     "probe",
+		Args:         map[string]any{"input": "clips/demo.mp4"},
+		WorkspaceDir: ws,
+		Secrets: map[string]string{
+			"MEDIA_API_KEY":      "allowed-token",
+			"UNDECLARED_SSH_KEY": "must-never-leak",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Invoke failed: %v", err)
+	}
+
+	// 1. Verify stdcopy demultiplexing of stdout, stderr, and non-zero exit code.
+	if res.Stdout != "{\"streams\":[]}\n" {
+		t.Errorf("Stdout = %q, want JSON stream output", res.Stdout)
+	}
+	if res.Stderr != "ffprobe warning: sample\n" {
+		t.Errorf("Stderr = %q, want stderr warning", res.Stderr)
+	}
+	if res.ExitCode != 2 {
+		t.Errorf("ExitCode = %d, want 2", res.ExitCode)
+	}
+
+	// 2. Verify auto-pull and zombie cleanup (only exited orphan removed, running peer untouched).
+	if len(fake.pulledRefs) != 1 || fake.pulledRefs[0] != "jrottenberg/ffmpeg:6-alpine" {
+		t.Errorf("pulledRefs = %v, want [jrottenberg/ffmpeg:6-alpine]", fake.pulledRefs)
+	}
+	if !reflect.DeepEqual(fake.removedIDs, []string{"zombie-exited"}) {
+		t.Errorf("removedIDs after startup cleanup = %v, want [zombie-exited]", fake.removedIDs)
+	}
+
+	// 3. Verify least-privilege container creation parameters.
+	st := fake.containers["ctr-1"]
+	if st == nil {
+		t.Fatal("expected ctr-1 in fake containers")
+	}
+	if st.cfg.Labels[LabelManagedBy] != ManagedByValue {
+		t.Errorf("missing managed-by=skrun label: %v", st.cfg.Labels)
+	}
+	if !st.cfg.NetworkDisabled || st.hostCfg.NetworkMode != "none" {
+		t.Errorf("expected network isolation (none), got disabled=%v mode=%q", st.cfg.NetworkDisabled, st.hostCfg.NetworkMode)
+	}
+	if !reflect.DeepEqual([]string(st.hostCfg.CapDrop), []string{"ALL"}) {
+		t.Errorf("CapDrop = %v, want [ALL]", st.hostCfg.CapDrop)
+	}
+	if !st.hostCfg.ReadonlyRootfs {
+		t.Error("expected ReadonlyRootfs = true")
+	}
+	if st.hostCfg.Resources.Memory != 256*1024*1024 {
+		t.Errorf("Memory = %d, want %d", st.hostCfg.Resources.Memory, 256*1024*1024)
+	}
+	if st.hostCfg.Resources.NanoCPUs != 1_500_000_000 {
+		t.Errorf("NanoCPUs = %d, want 1500000000", st.hostCfg.Resources.NanoCPUs)
+	}
+	if len(st.hostCfg.Mounts) != 1 || st.hostCfg.Mounts[0].Type != mount.TypeBind || !st.hostCfg.Mounts[0].ReadOnly || st.hostCfg.Mounts[0].Target != "/workspace" {
+		t.Errorf("unexpected workspace mount config: %+v", st.hostCfg.Mounts)
+	}
+
+	// 4. Verify secret whitelist filtering and argv execution.
+	wantCmd := []string{"ffprobe", "-i", "/workspace/clips/demo.mp4"}
+	if !reflect.DeepEqual(capturedExec.opts.Cmd, wantCmd) {
+		t.Errorf("Exec Cmd = %v, want %v", capturedExec.opts.Cmd, wantCmd)
+	}
+	wantEnv := []string{"MEDIA_API_KEY=allowed-token"}
+	if !reflect.DeepEqual(capturedExec.opts.Env, wantEnv) {
+		t.Errorf("Exec Env = %v, want strictly whitelisted %v", capturedExec.opts.Env, wantEnv)
+	}
+}
+
+func TestDockerBackend_WarmPoolReuseConcurrencyAndTTL(t *testing.T) {
+	fake := newFakeDockerClient()
+	fake.pullDelay = 15 * time.Millisecond
+	backend := newDockerBackendWithClient(fake, WithIdleTTL(60*time.Millisecond), WithOrphanCleanupOnStart(false))
+	defer backend.Close()
+
+	skill, err := spec.Parse([]byte(`
+name: echo-skill
+image: alpine:3.20
+tools:
+  - name: ping
+    inputs:
+      msg:
+        type: string
+        default: "pong"
+    command: ["echo", "{{.msg}}"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent cold-start burst should coalesce into a single container creation.
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := backend.Invoke(context.Background(), skill, InvokeRequest{
+				ToolName: "ping",
+				Args:     map[string]any{"msg": fmt.Sprintf("hi-%d", idx)},
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Invoke failed: %v", err)
+	}
+
+	if got := atomic.LoadInt64(&fake.createSeq); got != 1 {
+		t.Errorf("ContainerCreate count = %d, want 1 (warm pool coalescing)", got)
+	}
+	if got := atomic.LoadInt64(&fake.execSeq); got != workers {
+		t.Errorf("ContainerExecCreate count = %d, want %d", got, workers)
+	}
+	if backend.WarmPoolSize() != 1 {
+		t.Errorf("WarmPoolSize = %d, want 1", backend.WarmPoolSize())
+	}
+
+	// 2. Wait for idle TTL expiration and verify automatic container destruction.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if backend.WarmPoolSize() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if backend.WarmPoolSize() != 0 {
+		t.Fatalf("expected warm pool to evict idle container after TTL, size = %d", backend.WarmPoolSize())
+	}
+
+	fake.mu.Lock()
+	removedCount := len(fake.removedIDs)
+	fake.mu.Unlock()
+	if removedCount != 1 {
+		t.Errorf("removed container count after TTL = %d, want 1", removedCount)
+	}
+}
+
+func TestDockerBackend_WorkspaceSwitchAndCrashRecovery(t *testing.T) {
+	fake := newFakeDockerClient()
+	backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+	defer backend.Close()
+
+	skill := sampleMediaSkill()
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	// Call in ws1 -> creates ctr-1.
+	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
+		ToolName:     "probe",
+		Args:         map[string]any{"input": "a.mp4"},
+		WorkspaceDir: ws1,
+	}); err != nil {
+		t.Fatalf("Invoke ws1 failed: %v", err)
+	}
+
+	// Simulate ctr-1 crashing unexpectedly -> next call in ws1 must transparently recreate ctr-2.
+	fake.mu.Lock()
+	fake.containers["ctr-1"].running = false
+	fake.mu.Unlock()
+
+	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
+		ToolName:     "probe",
+		Args:         map[string]any{"input": "a.mp4"},
+		WorkspaceDir: ws1,
+	}); err != nil {
+		t.Fatalf("Invoke after crash failed: %v", err)
+	}
+	if got := atomic.LoadInt64(&fake.createSeq); got != 2 {
+		t.Errorf("createSeq after crash recovery = %d, want 2", got)
+	}
+
+	// Switch to ws2 -> fingerprint changes, must evict ctr-2 and create ctr-3 mounted to ws2.
+	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
+		ToolName:     "probe",
+		Args:         map[string]any{"input": "b.mp4"},
+		WorkspaceDir: ws2,
+	}); err != nil {
+		t.Fatalf("Invoke ws2 failed: %v", err)
+	}
+	if got := atomic.LoadInt64(&fake.createSeq); got != 3 {
+		t.Errorf("createSeq after workspace switch = %d, want 3", got)
+	}
+}
+
+func TestDockerBackend_FailClosedAndTimeouts(t *testing.T) {
+	t.Run("network allowlist fails closed until proxy is configured", func(t *testing.T) {
+		fake := newFakeDockerClient()
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		defer backend.Close()
+
+		allowlistSkill, err := spec.Parse([]byte(`
+name: api-client
+image: alpine:3.20
+permissions:
+  network: allowlist
+  allowed_domains: ["api.example.com"]
+tools:
+  - name: fetch
+    command: ["echo", "hi"]
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = backend.Invoke(context.Background(), allowlistSkill, InvokeRequest{ToolName: "fetch"})
+		if err == nil || !strings.Contains(err.Error(), "refusing to fall back to unrestricted network") {
+			t.Fatalf("expected fail-closed allowlist error, got: %v", err)
+		}
+	})
+
+	t.Run("digest mismatch rejected", func(t *testing.T) {
+		fake := newFakeDockerClient()
+		const wantDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		pinnedRef := "alpine:3.20@" + wantDigest
+		fake.images[pinnedRef] = types.ImageInspect{
+			ID:          "sha256:tampered",
+			RepoDigests: []string{"alpine@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+		}
+
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		defer backend.Close()
+
+		pinnedSkill, err := spec.Parse([]byte(fmt.Sprintf(`
+name: pinned
+image: alpine:3.20
+digest: %s
+tools:
+  - name: run
+    command: ["echo", "ok"]
+`, wantDigest)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = backend.Invoke(context.Background(), pinnedSkill, InvokeRequest{ToolName: "run"})
+		if err == nil || !strings.Contains(err.Error(), "digest verification failed") {
+			t.Fatalf("expected digest verification error, got: %v", err)
+		}
+	})
+
+	t.Run("execution timeout interrupts blocked stream", func(t *testing.T) {
+		fake := newFakeDockerClient()
+		fake.execHandler = func(rec fakeExecRecord) (string, string, int, time.Duration) {
+			return "slow", "", 0, 500 * time.Millisecond
+		}
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		defer backend.Close()
+
+		skill, _ := spec.Parse([]byte(`
+name: slow-skill
+image: alpine:3.20
+tools:
+  - name: hang
+    command: ["sleep", "10"]
+`))
+		_, err := backend.Invoke(context.Background(), skill, InvokeRequest{
+			ToolName: "hang",
+			Timeout:  40 * time.Millisecond,
+		})
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+		}
+	})
+}
