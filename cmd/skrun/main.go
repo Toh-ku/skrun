@@ -5,14 +5,16 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/tohku/skrun/internal/audit"
+	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=v0.2.0".
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -28,8 +30,17 @@ func main() {
 		newBackend: func() (cliBackend, error) {
 			return runtime.NewDockerBackend()
 		},
+		newServeBackend: func(idleTTL time.Duration) (cliBackend, error) {
+			if idleTTL > 0 {
+				return runtime.NewDockerBackend(runtime.WithIdleTTL(idleTTL))
+			}
+			return runtime.NewDockerBackend()
+		},
 		newAuditLogger: func() (cliAuditLogger, error) {
 			return audit.NewSQLiteLogger()
+		},
+		newGateway: func(cfg gateway.Config) (gateway.Server, error) {
+			return gateway.NewUnifiedServer(cfg)
 		},
 		getwd:  os.Getwd,
 		getenv: os.LookupEnv,

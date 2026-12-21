@@ -5,7 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,8 +19,11 @@ func TestLocalTapRegistry_ExamplesMediaKit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if !reflect.DeepEqual(names, []string{"media-kit"}) {
-		t.Errorf("List() = %v, want [media-kit]", names)
+	if !slices.Contains(names, "media-kit") || !slices.Contains(names, "filesystem-mcp") {
+		t.Errorf("List() = %v, want to include media-kit and filesystem-mcp", names)
+	}
+	if !slices.IsSorted(names) {
+		t.Errorf("List() = %v, want sorted order", names)
 	}
 
 	// Fetch by logical name from tap root.

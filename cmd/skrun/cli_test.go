@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tohku/skrun/internal/audit"
+	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/spec"
@@ -432,4 +433,166 @@ tools:
 	if !strings.Contains(stderr.String(), "warning: failed to open audit log") {
 		t.Errorf("expected fail-open warning on stderr, got: %s", stderr.String())
 	}
+}
+
+type stubGatewayServer struct {
+	stdioCalled bool
+	httpCalled  bool
+	httpAddr    string
+	err         error
+}
+
+func (s *stubGatewayServer) ServeStdio(ctx context.Context) error {
+	s.stdioCalled = true
+	return s.err
+}
+
+func (s *stubGatewayServer) ServeHTTP(ctx context.Context, addr string) error {
+	s.httpCalled = true
+	s.httpAddr = addr
+	return s.err
+}
+
+func TestCLI_ServeOptionsTransportsAndFailOpenAudit(t *testing.T) {
+	t.Run("default stdio transport passes config, keeps stdout clean, and closes backend", func(t *testing.T) {
+		backend := &stubBackend{}
+		gwStub := &stubGatewayServer{}
+		var capturedCfg gateway.Config
+		var capturedIdleTTL time.Duration
+
+		a, stdout, stderr, _, _ := newTestApp(t, "", backend, nil)
+		a.newServeBackend = func(idleTTL time.Duration) (cliBackend, error) {
+			capturedIdleTTL = idleTTL
+			return backend, nil
+		}
+		a.newGateway = func(cfg gateway.Config) (gateway.Server, error) {
+			capturedCfg = cfg
+			return gwStub, nil
+		}
+
+		if code := a.run(context.Background(), []string{"serve"}); code != 0 {
+			t.Fatalf("serve exit code = %d, stderr=%s", code, stderr.String())
+		}
+		if !gwStub.stdioCalled || gwStub.httpCalled {
+			t.Errorf("expected ServeStdio only, got stdio=%v http=%v", gwStub.stdioCalled, gwStub.httpCalled)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdio mode must never write diagnostics to stdout, got: %q", stdout.String())
+		}
+		if !backend.closed {
+			t.Error("expected backend.Close() on serve shutdown")
+		}
+		if capturedCfg.WorkspaceExplicit {
+			t.Error("expected WorkspaceExplicit=false when --workspace omitted")
+		}
+		if capturedCfg.IdleTTL != gateway.DefaultIdleTTL || capturedIdleTTL != gateway.DefaultIdleTTL {
+			t.Errorf("unexpected IdleTTL: cfg=%v backend=%v", capturedCfg.IdleTTL, capturedIdleTTL)
+		}
+		if capturedCfg.Audit == nil {
+			t.Error("expected Audit logger wired into gateway.Config")
+		}
+	})
+
+	t.Run("http transport wires explicit workspace, token from env, and never logs token", func(t *testing.T) {
+		backend := &stubBackend{}
+		gwStub := &stubGatewayServer{}
+		var capturedCfg gateway.Config
+
+		wsDir := t.TempDir()
+		canonicalWS, err := runtime.ValidateWorkspaceDir(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		const secretTok = "skrun-super-secret-http-token"
+		a, stdout, stderr, _, _ := newTestApp(t, "", backend, map[string]string{
+			"SKRUN_GATEWAY_TOKEN": secretTok,
+		})
+		a.newGateway = func(cfg gateway.Config) (gateway.Server, error) {
+			capturedCfg = cfg
+			return gwStub, nil
+		}
+
+		code := a.run(context.Background(), []string{
+			"serve",
+			"--transport", "http",
+			"--addr", "127.0.0.1:9123",
+			"--workspace", wsDir,
+			"--idle-ttl", "2m",
+			"--timeout", "90s",
+		})
+		if code != 0 {
+			t.Fatalf("serve http failed (code=%d): stderr=%s", code, stderr.String())
+		}
+		if !gwStub.httpCalled || gwStub.httpAddr != "127.0.0.1:9123" {
+			t.Errorf("expected ServeHTTP on 127.0.0.1:9123, got called=%v addr=%q", gwStub.httpCalled, gwStub.httpAddr)
+		}
+		if !capturedCfg.WorkspaceExplicit || capturedCfg.WorkspaceDir != canonicalWS {
+			t.Errorf("unexpected explicit workspace: explicit=%v dir=%q want=%q", capturedCfg.WorkspaceExplicit, capturedCfg.WorkspaceDir, canonicalWS)
+		}
+		if capturedCfg.IdleTTL != 2*time.Minute || capturedCfg.CallTimeout != 90*time.Second {
+			t.Errorf("unexpected durations: idle=%v timeout=%v", capturedCfg.IdleTTL, capturedCfg.CallTimeout)
+		}
+		if capturedCfg.AuthToken != secretTok {
+			t.Errorf("AuthToken = %q, want env fallback", capturedCfg.AuthToken)
+		}
+		if strings.Contains(stdout.String(), secretTok) || strings.Contains(stderr.String(), secretTok) {
+			t.Error("serve output leaked AuthToken value")
+		}
+	})
+
+	t.Run("rejects invalid serve flags and fails open when audit db fails", func(t *testing.T) {
+		backend := &stubBackend{}
+		gwStub := &stubGatewayServer{}
+		a, stdout, stderr, _, _ := newTestApp(t, "", backend, nil)
+		a.newGateway = func(cfg gateway.Config) (gateway.Server, error) {
+			return gwStub, nil
+		}
+
+		if code := a.run(context.Background(), []string{"serve", "--transport", "ws"}); code != 1 {
+			t.Errorf("expected exit 1 for unsupported transport, got %d", code)
+		}
+		if code := a.run(context.Background(), []string{"serve", "--addr", "127.0.0.1:8765"}); code != 1 {
+			t.Errorf("expected exit 1 for --addr in stdio mode, got %d", code)
+		}
+		if code := a.run(context.Background(), []string{"serve", "--workspace", filepath.Join(t.TempDir(), "missing")}); code != 1 {
+			t.Errorf("expected exit 1 for missing explicit --workspace, got %d", code)
+		}
+
+		// Fail-open audit failure writes warning to stderr only, leaving stdio stdout untouched.
+		stdout.Reset()
+		stderr.Reset()
+		a.newAuditLogger = func() (cliAuditLogger, error) {
+			return nil, errors.New("audit db unavailable")
+		}
+		if code := a.run(context.Background(), []string{"serve"}); code != 0 {
+			t.Fatalf("expected fail-open serve exit 0, got %d: %s", code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout in stdio mode, got %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "warning: failed to open audit log") {
+			t.Errorf("expected fail-open warning on stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("install and list mcp-stdio example skill shows dynamic tools", func(t *testing.T) {
+		fsMCPDir := filepath.Join("..", "..", "examples", "filesystem-mcp")
+		a, stdout, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
+
+		if code := a.run(context.Background(), []string{"install", "-y", fsMCPDir}); code != 0 {
+			t.Fatalf("install filesystem-mcp failed: %s", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Mode:        mcp-stdio") || !strings.Contains(stdout.String(), "Command:     node /app/dist/index.js /workspace") {
+			t.Errorf("expected mcp-stdio mode & command summary, got:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		if code := a.run(context.Background(), []string{"list"}); code != 0 {
+			t.Fatalf("list failed: %s", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "filesystem-mcp") || !strings.Contains(stdout.String(), "dynamic") {
+			t.Errorf("expected dynamic tools label in list output:\n%s", stdout.String())
+		}
+	})
 }

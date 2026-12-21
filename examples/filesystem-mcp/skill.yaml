@@ -1,0 +1,15 @@
+name: filesystem-mcp
+version: 1.0.0
+description: Read-only containerized MCP filesystem server exposed over mcp-stdio passthrough.
+image: mcp/filesystem:latest
+mode: mcp-stdio
+command:
+  - node
+  - /app/dist/index.js
+  - /workspace
+
+permissions:
+  network: none
+  workspace: ro
+  memory_mb: 256
+  cpus: 1.0

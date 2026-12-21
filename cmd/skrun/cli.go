@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tohku/skrun/internal/audit"
+	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/spec"
@@ -36,14 +37,16 @@ type cliAuditLogger interface {
 }
 
 type app struct {
-	stdin          io.Reader
-	stdout         io.Writer
-	stderr         io.Writer
-	newManager     func() (*registry.Manager, error)
-	newBackend     func() (cliBackend, error)
-	newAuditLogger func() (cliAuditLogger, error)
-	getwd          func() (string, error)
-	getenv         func(string) (string, bool)
+	stdin           io.Reader
+	stdout          io.Writer
+	stderr          io.Writer
+	newManager      func() (*registry.Manager, error)
+	newBackend      func() (cliBackend, error)
+	newServeBackend func(idleTTL time.Duration) (cliBackend, error)
+	newAuditLogger  func() (cliAuditLogger, error)
+	newGateway      func(cfg gateway.Config) (gateway.Server, error)
+	getwd           func() (string, error)
+	getenv          func(string) (string, bool)
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -70,8 +73,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	case "remove", "rm", "uninstall":
 		return a.cmdRemove(ctx, args[1:])
 	case "serve":
-		fmt.Fprintln(a.stdout, "skrun serve: unified MCP gateway is planned for v0.2.0")
-		return 0
+		return a.cmdServe(ctx, args[1:])
 	case "audit":
 		return a.cmdAudit(ctx, args[1:])
 	default:
@@ -93,7 +95,7 @@ Commands:
   list       List locally installed skills
   run        Execute a skill tool inside a sandboxed container
   remove     Uninstall a skill and clean up its synced SKILL.md
-  serve      Start the unified MCP gateway (planned for v0.2.0)
+  serve      Start the unified MCP gateway (stdio or Streamable HTTP)
   audit      View local skill invocation audit logs
   version    Print version information
 `)
@@ -294,6 +296,9 @@ func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []regis
 		fmt.Fprintf(a.stdout, "Digest:      %s\n", s.Digest)
 	}
 	fmt.Fprintf(a.stdout, "Mode:        %s\n", s.Mode)
+	if len(s.Command) > 0 {
+		fmt.Fprintf(a.stdout, "Command:     %s\n", strings.Join(s.Command, " "))
+	}
 	fmt.Fprintln(a.stdout, "Permissions:")
 	if s.Permissions.Network == spec.NetworkAllowlist {
 		fmt.Fprintf(a.stdout, "  Network:   %s (%s)\n", s.Permissions.Network, strings.Join(s.Permissions.AllowedDomains, ", "))
@@ -358,8 +363,12 @@ func (a *app) cmdList(ctx context.Context, args []string) int {
 		if ver == "" {
 			ver = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\n",
-			s.Name, ver, s.Mode, s.Permissions.Network, s.Permissions.Workspace, len(s.Tools))
+		toolsCol := strconv.Itoa(len(s.Tools))
+		if s.Mode == spec.ModeMCPStdio && len(s.Tools) == 0 {
+			toolsCol = "dynamic"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			s.Name, ver, s.Mode, s.Permissions.Network, s.Permissions.Workspace, toolsCol)
 	}
 	_ = tw.Flush()
 	return 0
@@ -614,6 +623,236 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		_, _ = io.WriteString(a.stderr, res.Stderr)
 	}
 	return res.ExitCode
+}
+
+func (a *app) cmdServe(ctx context.Context, args []string) int {
+	var (
+		transport         = "stdio"
+		addr              string
+		addrExplicit      bool
+		workspaceDir      string
+		workspaceExplicit bool
+		idleTTL           = gateway.DefaultIdleTTL
+		callTimeout       = gateway.DefaultCallTimeout
+		authToken         string
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			a.printServeUsage()
+			return 0
+		case arg == "-t" || arg == "--transport":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a value (stdio or http)\n", arg)
+				return 1
+			}
+			i++
+			transport = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--transport="):
+			transport = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--transport=")))
+		case arg == "--addr":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --addr requires a listen address (e.g. 127.0.0.1:8765)")
+				return 1
+			}
+			i++
+			addr = strings.TrimSpace(args[i])
+			addrExplicit = true
+		case strings.HasPrefix(arg, "--addr="):
+			addr = strings.TrimSpace(strings.TrimPrefix(arg, "--addr="))
+			addrExplicit = true
+		case arg == "-w" || arg == "--workspace":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a directory path\n", arg)
+				return 1
+			}
+			i++
+			workspaceDir = strings.TrimSpace(args[i])
+			workspaceExplicit = true
+		case strings.HasPrefix(arg, "--workspace="):
+			workspaceDir = strings.TrimSpace(strings.TrimPrefix(arg, "--workspace="))
+			workspaceExplicit = true
+		case arg == "--idle-ttl":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --idle-ttl requires a positive duration (e.g. 5m)")
+				return 1
+			}
+			i++
+			d, err := time.ParseDuration(args[i])
+			if err != nil || d <= 0 {
+				fmt.Fprintf(a.stderr, "error: invalid --idle-ttl %q: expected positive duration (e.g. 5m)\n", args[i])
+				return 1
+			}
+			idleTTL = d
+		case strings.HasPrefix(arg, "--idle-ttl="):
+			raw := strings.TrimPrefix(arg, "--idle-ttl=")
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				fmt.Fprintf(a.stderr, "error: invalid --idle-ttl %q: expected positive duration (e.g. 5m)\n", raw)
+				return 1
+			}
+			idleTTL = d
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --timeout requires a positive duration (e.g. 2m)")
+				return 1
+			}
+			i++
+			d, err := time.ParseDuration(args[i])
+			if err != nil || d <= 0 {
+				fmt.Fprintf(a.stderr, "error: invalid --timeout %q: expected positive duration (e.g. 2m)\n", args[i])
+				return 1
+			}
+			callTimeout = d
+		case strings.HasPrefix(arg, "--timeout="):
+			raw := strings.TrimPrefix(arg, "--timeout=")
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				fmt.Fprintf(a.stderr, "error: invalid --timeout %q: expected positive duration (e.g. 2m)\n", raw)
+				return 1
+			}
+			callTimeout = d
+		case arg == "--token":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --token requires a value")
+				return 1
+			}
+			i++
+			authToken = args[i]
+		case strings.HasPrefix(arg, "--token="):
+			authToken = strings.TrimPrefix(arg, "--token=")
+		default:
+			fmt.Fprintf(a.stderr, "error: unknown flag or argument for serve: %s\n", arg)
+			return 1
+		}
+	}
+
+	switch transport {
+	case "stdio", "http":
+	default:
+		fmt.Fprintf(a.stderr, "error: unsupported --transport %q (expected stdio or http)\n", transport)
+		return 1
+	}
+	if transport == "stdio" && addrExplicit {
+		fmt.Fprintln(a.stderr, "error: --addr is only valid when --transport is http")
+		return 1
+	}
+	if transport == "http" && addr == "" {
+		addr = gateway.DefaultHTTPAddr
+	}
+	if transport == "http" && authToken == "" && a.getenv != nil {
+		if envTok, ok := a.getenv("SKRUN_GATEWAY_TOKEN"); ok && strings.TrimSpace(envTok) != "" {
+			authToken = envTok
+		}
+	}
+
+	if workspaceExplicit {
+		validatedWS, err := runtime.ValidateWorkspaceDir(workspaceDir)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "error: invalid --workspace: %v\n", err)
+			return 1
+		}
+		workspaceDir = validatedWS
+	} else if a.getwd != nil {
+		if wd, err := a.getwd(); err == nil {
+			workspaceDir = wd
+		}
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	var backend cliBackend
+	if a.newServeBackend != nil {
+		backend, err = a.newServeBackend(idleTTL)
+	} else {
+		backend, err = a.newBackend()
+	}
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize container runtime: %v\n", err)
+		return 1
+	}
+	defer backend.Close()
+
+	// Fail-open audit logging per ADR-0009: never block gateway startup or pollute stdio stdout.
+	var auditLogger audit.Logger
+	if a.newAuditLogger != nil {
+		al, aerr := a.newAuditLogger()
+		if aerr != nil {
+			fmt.Fprintf(a.stderr, "warning: failed to open audit log (continuing without persistence): %v\n", aerr)
+		} else {
+			defer al.Close()
+			auditLogger = al
+		}
+	}
+
+	gwFactory := a.newGateway
+	if gwFactory == nil {
+		gwFactory = func(cfg gateway.Config) (gateway.Server, error) {
+			return gateway.NewUnifiedServer(cfg)
+		}
+	}
+
+	srv, err := gwFactory(gateway.Config{
+		Store:             mgr,
+		Backend:           backend,
+		Audit:             auditLogger,
+		WorkspaceDir:      workspaceDir,
+		WorkspaceExplicit: workspaceExplicit,
+		IdleTTL:           idleTTL,
+		CallTimeout:       callTimeout,
+		AuthToken:         authToken,
+		Version:           version,
+		ErrOut:            a.stderr,
+		Getenv:            a.getenv,
+	})
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize MCP gateway: %v\n", err)
+		return 1
+	}
+
+	if transport == "http" {
+		if authToken != "" {
+			fmt.Fprintf(a.stderr, "skrun MCP gateway (Streamable HTTP, Bearer auth enabled) listening on http://%s\n", addr)
+		} else {
+			fmt.Fprintf(a.stderr, "skrun MCP gateway (Streamable HTTP) listening on http://%s\n", addr)
+		}
+		if err := srv.ServeHTTP(ctx, addr); err != nil {
+			fmt.Fprintf(a.stderr, "error: serve MCP over HTTP: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if err := srv.ServeStdio(ctx); err != nil {
+		fmt.Fprintf(a.stderr, "error: serve MCP over stdio: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (a *app) printServeUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun serve [options]
+
+Options:
+  -t, --transport <stdio|http>  MCP transport protocol (default: stdio)
+      --addr <host:port>        Listen address for Streamable HTTP (default: 127.0.0.1:8765)
+  -w, --workspace <dir>         Explicit host workspace root boundary (default: current dir; adapts to MCP roots)
+      --idle-ttl <duration>     Warm-pool container idle expiration (default: 5m)
+      --timeout <duration>      Maximum per-tool invocation duration (default: 5m)
+      --token <secret>          Optional Bearer token for Streamable HTTP (or set SKRUN_GATEWAY_TOKEN)
+
+Examples:
+  skrun serve
+  skrun serve --workspace /path/to/project
+  skrun serve --transport http --addr 127.0.0.1:8765 --token my-local-token
+`)
 }
 
 func (a *app) cmdAudit(ctx context.Context, args []string) int {

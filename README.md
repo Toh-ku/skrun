@@ -66,8 +66,54 @@ go build -o bin/skrun ./cmd/skrun
 ./bin/skrun run media-kit probe_video --input demo.mp4
 ./bin/skrun run media-kit to_gif --input demo.mp4 --output out/demo.gif --duration 10
 
-# 6. 干净卸载 Skill 并清理受管 SKILL.md
+# 6. 启动统一 MCP 网关（聚合所有已安装 Skill 的 Tools / Resources / Prompts）
+./bin/skrun serve                                                           # stdio 模式（供 AI 客户端拉起）
+./bin/skrun serve --transport http --addr 127.0.0.1:8765 --token my-token   # Streamable HTTP 模式
+
+# 7. 查看本地 SQLite 调用审计日志（自动脱敏密钥与敏感参数）
+./bin/skrun audit --limit 20
+./bin/skrun audit --skill media-kit --status blocked --json
+
+# 8. 干净卸载 Skill 并清理受管 SKILL.md
 ./bin/skrun remove media-kit
+```
+
+### 接入 AI 客户端（统一 MCP 网关）
+
+只需在 Claude Code / Cursor / Codex / Gemini CLI 中注册**唯一一个** `skrun` MCP 端点；之后任意 `skrun install` / `skrun remove` 的 Skill（含 `mode: command` 与 `mode: mcp-stdio`）均动态生效，无需重启或重复改配置：
+
+**方式 A：Stdio（推荐，本地客户端自动拉起）**
+
+```json
+{
+  "mcpServers": {
+    "skrun": {
+      "command": "skrun",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+> 若需锁定工作区边界，可显式传入 `"args": ["serve", "--workspace", "/path/to/project"]`；未显式传入时默认使用启动目录，并自动适配客户端 MCP Roots。
+
+**方式 B：Streamable HTTP（本地常驻网关）**
+
+```bash
+skrun serve --transport http --addr 127.0.0.1:8765 --token your-local-token
+```
+
+```json
+{
+  "mcpServers": {
+    "skrun": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer your-local-token"
+      }
+    }
+  }
+}
 ```
 
 ---
@@ -96,8 +142,8 @@ skrun/
 
 - [x] 项目初始化、核心包接口设计、路径安全校验与 ADR 决策文档体系
 - [x] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + `~/.agents/skills` 同步 + CLI (`doctor` / `install` / `list` / `run` / `remove`)
-- [ ] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`） + SQLite 审计日志
-- [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板
+- [x] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`，动态发现与 MCP Roots）+ `mode: mcp-stdio` 容器透传 + 纯 Go SQLite 审计日志（`skrun serve` / `skrun audit`）
+- [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板 + `skrun client connect`
 - [ ] **v0.4.0**：`RemoteBackend`（远端 Docker 支持）
 
 ---
