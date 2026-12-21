@@ -8,6 +8,7 @@ import (
 	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 )
 
 const (
@@ -39,6 +40,7 @@ type Config struct {
 	Store             SkillStore
 	Backend           runtime.RuntimeBackend
 	Audit             audit.Logger
+	Secrets           secret.Store
 	WorkspaceDir      string
 	WorkspaceExplicit bool
 	IdleTTL           time.Duration

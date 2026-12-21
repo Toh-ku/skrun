@@ -22,6 +22,7 @@ import (
 	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
 
@@ -799,5 +800,90 @@ tools:
 	recs, err := auditLogger.Query(context.Background(), audit.QueryFilter{Caller: audit.CallerMCPHTTP})
 	if err != nil || len(recs) != 1 || recs[0].ToolName != "ping" {
 		t.Fatalf("expected 1 mcp-http audit record, err=%v recs=%+v", err, recs)
+	}
+}
+
+func TestGateway_SecretBrokerIsolationAndAuditScrubbing(t *testing.T) {
+	mgr := newTestManager(t)
+	installTestSkill(t, mgr, `
+name: broker-skill
+version: 1.0.0
+image: alpine:3.20
+permissions:
+  network: none
+  workspace: none
+  secrets:
+    - API_TOKEN
+tools:
+  - name: call_api
+    command: ["echo", "ok"]
+`, "# Broker Skill\n")
+
+	vault, err := secret.NewFileVault(secret.WithHomeDir(mgr.HomeDir()), secret.WithGetenv(func(string) (string, bool) { return "", false }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const vaultSecret = "sk_live_brokerSecret999"
+	if err := vault.Set(context.Background(), "API_TOKEN", vaultSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Grant(context.Background(), "broker-skill", "API_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+
+	auditLogger, err := audit.NewSQLiteLogger(audit.WithHomeDir(mgr.HomeDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditLogger.Close()
+
+	backend := &fakeGatewayBackend{
+		invokeFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
+			if req.Secrets["API_TOKEN"] != vaultSecret {
+				return nil, errors.New("expected granted vault secret")
+			}
+			// Simulate error echoing secret to confirm gateway audit scrubbing works on vault secrets too.
+			return nil, errors.New("upstream rejected token " + vaultSecret)
+		},
+	}
+
+	gw, err := NewUnifiedServer(Config{
+		Store:   mgr,
+		Backend: backend,
+		Audit:   auditLogger,
+		Secrets: vault,
+		Getenv:  func(string) (string, bool) { return "", false },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	srvT, cliT := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = gw.ServeTransport(ctx, srvT, audit.CallerMCPStdio) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "sec-client", Version: "1.0"}, nil)
+	cs, err := client.Connect(context.Background(), cliT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "broker-skill__call_api"})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected IsError=true result, err=%v res=%+v", err, res)
+	}
+	if strings.Contains(extractTextSummary(res.Content), vaultSecret) {
+		t.Fatalf("CallTool error text leaked vault secret: %s", extractTextSummary(res.Content))
+	}
+
+	recs, err := auditLogger.Query(context.Background(), audit.QueryFilter{SkillName: "broker-skill"})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected 1 audit record, err=%v len=%d", err, len(recs))
+	}
+	if strings.Contains(recs[0].ErrorMsg, vaultSecret) || !strings.Contains(recs[0].ErrorMsg, audit.RedactedValue) {
+		t.Errorf("audit record failed to scrub vault secret: %q", recs[0].ErrorMsg)
 	}
 }

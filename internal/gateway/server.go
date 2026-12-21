@@ -19,6 +19,7 @@ import (
 	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
 
@@ -30,6 +31,7 @@ type UnifiedServer struct {
 	store             SkillStore
 	backend           runtime.RuntimeBackend
 	auditLogger       audit.Logger
+	secretStore       secret.Store
 	workspaceDir      string
 	workspaceExplicit bool
 	callTimeout       time.Duration
@@ -84,6 +86,7 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 		store:             cfg.Store,
 		backend:           cfg.Backend,
 		auditLogger:       cfg.Audit,
+		secretStore:       cfg.Secrets,
 		workspaceDir:      strings.TrimSpace(cfg.WorkspaceDir),
 		workspaceExplicit: cfg.WorkspaceExplicit,
 		callTimeout:       callTimeout,
@@ -289,7 +292,10 @@ func (g *UnifiedServer) listUpstreamTools(ctx context.Context, skill *spec.Skill
 	if err != nil {
 		return nil, err
 	}
-	secrets := collectAllowedSecrets(skill.Permissions.Secrets, g.getenv)
+	secrets, err := g.resolveSecretsForSkill(ctx, skill)
+	if err != nil {
+		return nil, err
+	}
 
 	listCtx, cancel := withTimeout(ctx, g.callTimeout)
 	defer cancel()
@@ -351,7 +357,22 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 
 	skill := installed.Package.Spec
 	start := time.Now()
-	secrets := collectAllowedSecrets(skill.Permissions.Secrets, g.getenv)
+	secrets, secErr := g.resolveSecretsForSkill(ctx, skill)
+	if secErr != nil {
+		errText := audit.SanitizeText(secErr.Error(), nil, audit.MaxErrorBytes)
+		g.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     caller,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   audit.SanitizeArgsJSON(string(params.Arguments), nil),
+			Status:     audit.StatusError,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   errText,
+		})
+		return toolErrorResult(errText), nil
+	}
 	secretVals := audit.SecretValues(secrets)
 
 	argsMap, decErr := decodeToolArguments(params.Arguments)
@@ -730,20 +751,15 @@ func resolveSkillWorkspace(skill *spec.SkillSpec, workspaceDir string) (string, 
 	return runtime.ValidateWorkspaceDir(workspaceDir)
 }
 
-func collectAllowedSecrets(allowedKeys []string, getenv func(string) (string, bool)) map[string]string {
-	if len(allowedKeys) == 0 || getenv == nil {
-		return nil
+func (g *UnifiedServer) resolveSecretsForSkill(ctx context.Context, skill *spec.SkillSpec) (map[string]string, error) {
+	if len(skill.Permissions.Secrets) == 0 {
+		return nil, nil
 	}
-	secrets := make(map[string]string, len(allowedKeys))
-	for _, k := range allowedKeys {
-		if val, ok := getenv(k); ok && val != "" {
-			secrets[k] = val
-		}
+	resolved, _, err := secret.ResolveSkillSecrets(ctx, g.secretStore, skill.Name, skill.Permissions.Secrets, g.getenv)
+	if err != nil {
+		return nil, fmt.Errorf("resolve secrets for skill %q: %w", skill.Name, err)
 	}
-	if len(secrets) == 0 {
-		return nil
-	}
-	return secrets
+	return resolved, nil
 }
 
 func formatToolDescription(skill *spec.SkillSpec, toolDesc string) string {
