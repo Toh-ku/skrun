@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/spec"
@@ -75,6 +77,9 @@ func newTestApp(t *testing.T, stdin string, backend cliBackend, env map[string]s
 		newBackend: func() (cliBackend, error) {
 			return backend, nil
 		},
+		newAuditLogger: func() (cliAuditLogger, error) {
+			return audit.NewSQLiteLogger(audit.WithHomeDir(skrunHome))
+		},
 		getwd: func() (string, error) {
 			return workDir, nil
 		},
@@ -107,6 +112,9 @@ func TestCLI_Doctor(t *testing.T) {
 		}
 		if !strings.Contains(stdout.String(), "29.10.2 (API 1.57, linux/amd64)") {
 			t.Errorf("unexpected doctor output: %s", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "[OK]   Audit log:") {
+			t.Errorf("expected audit log status in doctor output: %s", stdout.String())
 		}
 	})
 
@@ -161,6 +169,9 @@ func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
 		},
 		newBackend: func() (cliBackend, error) {
 			return backend, nil
+		},
+		newAuditLogger: func() (cliAuditLogger, error) {
+			return audit.NewSQLiteLogger(audit.WithHomeDir(skrunHome))
 		},
 		getwd: func() (string, error) {
 			return workDir, nil
@@ -289,5 +300,136 @@ tools:
 	wantSecrets := map[string]string{"ALLOWED_API_KEY": "secret-123"}
 	if !reflect.DeepEqual(backend.lastReq.Secrets, wantSecrets) {
 		t.Errorf("Secrets = %#v, want strictly whitelisted %#v", backend.lastReq.Secrets, wantSecrets)
+	}
+}
+
+func TestCLI_AuditRecordingQueryAndRedaction(t *testing.T) {
+	skillDir := t.TempDir()
+	manifest := `
+name: audit-skill
+version: 0.1.0
+image: alpine:3.20
+permissions:
+  network: none
+  workspace: ro
+  secrets:
+    - API_SECRET
+tools:
+  - name: inspect
+    inputs:
+      input:
+        type: file
+        access: ro
+        required: true
+      token:
+        type: string
+    command: ["cat", "/workspace/{{.input}}"]
+`
+	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, registry.WorkflowFilename), []byte("# Audit Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := &stubBackend{
+		invokeRes: &runtime.InvokeResult{
+			Stdout:   "ok\n",
+			ExitCode: 0,
+			Duration: 15 * time.Millisecond,
+		},
+	}
+	env := map[string]string{"API_SECRET": "super-secret-xyz"}
+	a, stdout, stderr, _, _ := newTestApp(t, "", backend, env)
+
+	if code := a.run(context.Background(), []string{"install", "-y", skillDir}); code != 0 {
+		t.Fatalf("install failed: %s", stderr.String())
+	}
+
+	// 1. Successful invocation with a sensitive input parameter.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{
+		"run", "audit-skill", "inspect",
+		"--input", "doc.txt",
+		"--token", "my-raw-token",
+	}); code != 0 {
+		t.Fatalf("run ok failed: %s", stderr.String())
+	}
+
+	// 2. Invocation blocked by workspace boundary error (leaking secret value in error).
+	backend.invokeErr = errors.New("tool \"inspect\" file argument \"input\": file path escapes workspace boundary (super-secret-xyz)")
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{
+		"run", "audit-skill", "inspect",
+		"--input", "../etc/passwd",
+	}); code != 1 {
+		t.Fatalf("expected exit code 1 on blocked error, got %d", code)
+	}
+
+	// 3. Query via `skrun audit --json` and verify redaction + statuses.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"audit", "--skill", "audit-skill", "--json"}); code != 0 {
+		t.Fatalf("audit --json failed: %s", stderr.String())
+	}
+
+	var recs []audit.Record
+	if err := json.Unmarshal(stdout.Bytes(), &recs); err != nil {
+		t.Fatalf("unmarshal audit json: %v\n%s", err, stdout.String())
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 audit records, got %d: %+v", len(recs), recs)
+	}
+
+	// Newest first: blocked record then ok record.
+	blockedRec := recs[0]
+	okRec := recs[1]
+	if blockedRec.Status != audit.StatusBlocked {
+		t.Errorf("blockedRec.Status = %q, want %q", blockedRec.Status, audit.StatusBlocked)
+	}
+	if strings.Contains(blockedRec.ErrorMsg, "super-secret-xyz") {
+		t.Errorf("audit error leaked secret: %s", blockedRec.ErrorMsg)
+	}
+	if !strings.Contains(blockedRec.ErrorMsg, audit.RedactedValue) {
+		t.Errorf("expected redacted marker in error_msg: %s", blockedRec.ErrorMsg)
+	}
+	if okRec.Status != audit.StatusOK || okRec.Caller != audit.CallerCLI {
+		t.Errorf("unexpected okRec: %+v", okRec)
+	}
+	if strings.Contains(okRec.ArgsJSON, "my-raw-token") {
+		t.Errorf("audit args_json leaked token parameter: %s", okRec.ArgsJSON)
+	}
+
+	// 4. Table output with --status filter.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"audit", "--status", "blocked", "--limit", "5"}); code != 0 {
+		t.Fatalf("audit table failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "audit-skill") || !strings.Contains(stdout.String(), "blocked") {
+		t.Errorf("unexpected audit table output:\n%s", stdout.String())
+	}
+
+	// 5. Invalid --status fails cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"audit", "--status", "invalid"}); code != 1 {
+		t.Fatalf("expected exit code 1 for invalid --status, got %d", code)
+	}
+
+	// 6. Audit logger failure is fail-open and does not break `skrun run`.
+	backend.invokeErr = nil
+	a.newAuditLogger = func() (cliAuditLogger, error) {
+		return nil, errors.New("disk read-only")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "audit-skill", "inspect", "--input", "doc.txt"}); code != 0 {
+		t.Fatalf("expected fail-open run exit code 0, got %d; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: failed to open audit log") {
+		t.Errorf("expected fail-open warning on stderr, got: %s", stderr.String())
 	}
 }
