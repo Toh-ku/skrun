@@ -96,7 +96,7 @@ skrun/
 
 - [x] 项目初始化、核心包接口设计、路径安全校验与 ADR 决策文档体系
 - [x] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + `~/.agents/skills` 同步 + CLI (`doctor` / `install` / `list` / `run` / `remove`)
-- [ ] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`）+ 多客户端 `SKILL.md` 自动同步 + SQLite 审计日志
+- [ ] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`） + SQLite 审计日志
 - [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板
 - [ ] **v0.4.0**：`RemoteBackend`（远端 Docker 支持）
 
