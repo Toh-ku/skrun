@@ -6,11 +6,12 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 )
 
-// version can be overridden at build time via -ldflags "-X main.version=v0.1.0".
+// version can be overridden at build time via -ldflags "-X main.version=v0.2.0".
 var version = "0.1.0"
 
 func main() {
@@ -26,6 +27,9 @@ func main() {
 		},
 		newBackend: func() (cliBackend, error) {
 			return runtime.NewDockerBackend()
+		},
+		newAuditLogger: func() (cliAuditLogger, error) {
+			return audit.NewSQLiteLogger()
 		},
 		getwd:  os.Getwd,
 		getenv: os.LookupEnv,

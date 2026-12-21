@@ -3,16 +3,19 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/spec"
@@ -24,14 +27,23 @@ type cliBackend interface {
 	InspectEngine(ctx context.Context) (*runtime.EngineInfo, error)
 }
 
+// cliAuditLogger narrows audit.SQLiteLogger for CLI audit queries and doctor diagnostics.
+type cliAuditLogger interface {
+	audit.Logger
+	Path() string
+	Ping(ctx context.Context) error
+	Count(ctx context.Context) (int64, error)
+}
+
 type app struct {
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
-	newManager func() (*registry.Manager, error)
-	newBackend func() (cliBackend, error)
-	getwd      func() (string, error)
-	getenv     func(string) (string, bool)
+	stdin          io.Reader
+	stdout         io.Writer
+	stderr         io.Writer
+	newManager     func() (*registry.Manager, error)
+	newBackend     func() (cliBackend, error)
+	newAuditLogger func() (cliAuditLogger, error)
+	getwd          func() (string, error)
+	getenv         func(string) (string, bool)
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -61,8 +73,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		fmt.Fprintln(a.stdout, "skrun serve: unified MCP gateway is planned for v0.2.0")
 		return 0
 	case "audit":
-		fmt.Fprintln(a.stdout, "skrun audit: local SQLite invocation audit log is planned for v0.2.0")
-		return 0
+		return a.cmdAudit(ctx, args[1:])
 	default:
 		fmt.Fprintf(a.stderr, "unknown command: %s\n\n", args[0])
 		a.printUsage()
@@ -83,7 +94,7 @@ Commands:
   run        Execute a skill tool inside a sandboxed container
   remove     Uninstall a skill and clean up its synced SKILL.md
   serve      Start the unified MCP gateway (planned for v0.2.0)
-  audit      View local skill invocation audit logs (planned for v0.2.0)
+  audit      View local skill invocation audit logs
   version    Print version information
 `)
 }
@@ -132,6 +143,25 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) int {
 				fmt.Fprintf(a.stdout, "  [OK]   Agent sync target (%s): %s\n", st.ID, st.SkillsDir)
 			} else {
 				fmt.Fprintf(a.stdout, "  [INFO] Agent sync target (%s): %s (will be created on first install)\n", st.ID, st.SkillsDir)
+			}
+		}
+	}
+
+	if a.newAuditLogger != nil {
+		al, aerr := a.newAuditLogger()
+		if aerr != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] Audit log: %v\n", aerr)
+			hasFailure = true
+		} else {
+			defer al.Close()
+			if perr := al.Ping(ctx); perr != nil {
+				fmt.Fprintf(a.stdout, "  [FAIL] Audit log (%s): %v\n", al.Path(), perr)
+				hasFailure = true
+			} else if count, cerr := al.Count(ctx); cerr != nil {
+				fmt.Fprintf(a.stdout, "  [FAIL] Audit log (%s): %v\n", al.Path(), cerr)
+				hasFailure = true
+			} else {
+				fmt.Fprintf(a.stdout, "  [OK]   Audit log: %s (%d record(s))\n", al.Path(), count)
 			}
 		}
 	}
@@ -445,8 +475,20 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		return 0
 	}
 
+	start := time.Now()
 	cliStringArgs, err := parseDynamicToolArgs(toolSpec, toolRawArgs, &workspaceDir, &timeout)
 	if err != nil {
+		a.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     audit.CallerCLI,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   "{}",
+			Status:     audit.StatusBlocked,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   err.Error(),
+		})
 		fmt.Fprintf(a.stderr, "error: %v\n\n", err)
 		a.printToolHelp(skillName, toolSpec)
 		return 1
@@ -454,6 +496,21 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 
 	typedArgs, err := toolSpec.CoerceCLIArgs(cliStringArgs)
 	if err != nil {
+		rawMap := make(map[string]any, len(cliStringArgs))
+		for k, v := range cliStringArgs {
+			rawMap[k] = v
+		}
+		a.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     audit.CallerCLI,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   audit.SanitizeArgs(rawMap, nil),
+			Status:     audit.StatusBlocked,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   err.Error(),
+		})
 		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return 1
 	}
@@ -461,6 +518,17 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 	if workspaceDir == "" && skillSpec.Permissions.Workspace != spec.WorkspaceNone {
 		wd, werr := a.getwd()
 		if werr != nil {
+			a.recordAudit(ctx, audit.Record{
+				Timestamp:  start.UTC(),
+				Caller:     audit.CallerCLI,
+				SkillName:  skillName,
+				ToolName:   toolName,
+				ArgsJSON:   audit.SanitizeArgs(typedArgs, nil),
+				Status:     audit.StatusBlocked,
+				ExitCode:   1,
+				DurationMS: time.Since(start).Milliseconds(),
+				ErrorMsg:   werr.Error(),
+			})
 			fmt.Fprintf(a.stderr, "error: determine current working directory: %v\n", werr)
 			return 1
 		}
@@ -469,9 +537,22 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 
 	// Strictly read only secrets explicitly declared in skill.Permissions.Secrets.
 	secrets := collectAllowedEnvSecrets(skillSpec.Permissions.Secrets, a.getenv)
+	secretVals := audit.SecretValues(secrets)
+	sanitizedArgs := audit.SanitizeArgs(typedArgs, secretVals)
 
 	backend, err := a.newBackend()
 	if err != nil {
+		a.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     audit.CallerCLI,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   sanitizedArgs,
+			Status:     audit.StatusError,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   audit.SanitizeText(err.Error(), secretVals, audit.MaxErrorBytes),
+		})
 		fmt.Fprintf(a.stderr, "error: initialize container runtime: %v\n", err)
 		return 1
 	}
@@ -485,9 +566,46 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		Timeout:      timeout,
 	})
 	if err != nil {
+		status := audit.StatusError
+		if isBlockedInvocationError(err) {
+			status = audit.StatusBlocked
+		}
+		a.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     audit.CallerCLI,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   sanitizedArgs,
+			Status:     status,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   audit.SanitizeText(err.Error(), secretVals, audit.MaxErrorBytes),
+		})
 		fmt.Fprintf(a.stderr, "error: execute %s/%s: %v\n", skillName, toolName, err)
 		return 1
 	}
+
+	durationMS := res.Duration.Milliseconds()
+	if durationMS == 0 {
+		durationMS = time.Since(start).Milliseconds()
+	}
+	status := audit.StatusOK
+	errMsg := ""
+	if res.ExitCode != 0 {
+		status = audit.StatusError
+		errMsg = audit.SanitizeText(strings.TrimSpace(res.Stderr), secretVals, audit.MaxErrorBytes)
+	}
+	a.recordAudit(ctx, audit.Record{
+		Timestamp:  start.UTC(),
+		Caller:     audit.CallerCLI,
+		SkillName:  skillName,
+		ToolName:   toolName,
+		ArgsJSON:   sanitizedArgs,
+		Status:     status,
+		ExitCode:   res.ExitCode,
+		DurationMS: durationMS,
+		ErrorMsg:   errMsg,
+	})
 
 	if res.Stdout != "" {
 		_, _ = io.WriteString(a.stdout, res.Stdout)
@@ -496,6 +614,221 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		_, _ = io.WriteString(a.stderr, res.Stderr)
 	}
 	return res.ExitCode
+}
+
+func (a *app) cmdAudit(ctx context.Context, args []string) int {
+	var (
+		filter   = audit.QueryFilter{Limit: audit.DefaultLimit}
+		jsonOut  bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			a.printAuditUsage()
+			return 0
+		case arg == "--json":
+			jsonOut = true
+		case arg == "-n" || arg == "--limit":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a positive integer\n", arg)
+				return 1
+			}
+			i++
+			n, err := parsePositiveInt(args[i])
+			if err != nil {
+				fmt.Fprintf(a.stderr, "error: invalid --limit %q: %v\n", args[i], err)
+				return 1
+			}
+			filter.Limit = n
+		case strings.HasPrefix(arg, "--limit="):
+			raw := strings.TrimPrefix(arg, "--limit=")
+			n, err := parsePositiveInt(raw)
+			if err != nil {
+				fmt.Fprintf(a.stderr, "error: invalid --limit %q: %v\n", raw, err)
+				return 1
+			}
+			filter.Limit = n
+		case arg == "--skill":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --skill requires a skill name")
+				return 1
+			}
+			i++
+			filter.SkillName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--skill="):
+			filter.SkillName = strings.TrimSpace(strings.TrimPrefix(arg, "--skill="))
+		case arg == "--caller":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --caller requires a value (cli, mcp-stdio, mcp-http)")
+				return 1
+			}
+			i++
+			filter.Caller = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--caller="):
+			filter.Caller = strings.TrimSpace(strings.TrimPrefix(arg, "--caller="))
+		case arg == "--status":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --status requires a value (ok, error, blocked)")
+				return 1
+			}
+			i++
+			filter.Status = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--status="):
+			filter.Status = strings.TrimSpace(strings.TrimPrefix(arg, "--status="))
+		default:
+			fmt.Fprintf(a.stderr, "error: unknown flag or argument for audit: %s\n", arg)
+			return 1
+		}
+	}
+
+	if filter.Status != "" &&
+		filter.Status != audit.StatusOK &&
+		filter.Status != audit.StatusError &&
+		filter.Status != audit.StatusBlocked {
+		fmt.Fprintf(a.stderr, "error: invalid --status %q (expected ok, error, or blocked)\n", filter.Status)
+		return 1
+	}
+
+	if a.newAuditLogger == nil {
+		fmt.Fprintln(a.stderr, "error: audit logger is not configured")
+		return 1
+	}
+
+	logger, err := a.newAuditLogger()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: open audit log: %v\n", err)
+		return 1
+	}
+	defer logger.Close()
+
+	records, err := logger.Query(ctx, filter)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: query audit log: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		if records == nil {
+			records = []audit.Record{}
+		}
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(records); err != nil {
+			fmt.Fprintf(a.stderr, "error: encode audit log json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(records) == 0 {
+		fmt.Fprintln(a.stdout, "No audit records found.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tCALLER\tSKILL\tTOOL\tSTATUS\tEXIT\tDURATION\tERROR")
+	for _, rec := range records {
+		ts := "-"
+		if !rec.Timestamp.IsZero() {
+			ts = rec.Timestamp.UTC().Format("2006-01-02 15:04:05Z")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%dms\t%s\n",
+			ts,
+			rec.Caller,
+			rec.SkillName,
+			rec.ToolName,
+			rec.Status,
+			rec.ExitCode,
+			rec.DurationMS,
+			summarizeTableCell(rec.ErrorMsg, 64),
+		)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) printAuditUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun audit [options]
+
+Options:
+  -n, --limit <n>       Maximum number of records to display (default: 50)
+      --skill <name>    Filter records by skill name
+      --caller <name>   Filter records by caller (cli, mcp-stdio, mcp-http)
+      --status <state>  Filter records by status (ok, error, blocked)
+      --json            Output audit records as formatted JSON
+`)
+}
+
+func (a *app) recordAudit(ctx context.Context, rec audit.Record) {
+	if a.newAuditLogger == nil {
+		return
+	}
+	logger, err := a.newAuditLogger()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "warning: failed to open audit log: %v\n", err)
+		return
+	}
+	defer logger.Close()
+
+	writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := logger.Log(writeCtx, rec); err != nil {
+		fmt.Fprintf(a.stderr, "warning: failed to write audit log: %v\n", err)
+	}
+}
+
+func isBlockedInvocationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	blockedHints := []string{
+		"escapes workspace",
+		"absolute file path",
+		"drive-qualified file path",
+		"symlink",
+		"workspace directory",
+		"missing required input",
+		"unknown input parameter",
+		"invalid input",
+		"invalid file",
+		"not allowed",
+	}
+	for _, hint := range blockedHints {
+		if strings.Contains(msg, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePositiveInt(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0, errors.New("expected a positive integer")
+	}
+	return n, nil
+}
+
+func summarizeTableCell(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "-"
+	}
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 func (a *app) printRunUsage() {
