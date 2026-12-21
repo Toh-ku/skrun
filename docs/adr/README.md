@@ -11,6 +11,10 @@
 | [ADR-0003](./0003-zero-copy-data-plane-and-sandbox-security.md) | 零拷贝大文件数据面与默认最小权限沙箱安全模型 | Accepted | 2026-12-19 |
 | [ADR-0004](./0004-oci-registry-and-git-tap-distribution.md) | 复用 OCI 镜像仓库与 GitHub Tap 索引的零成本分发体系 | Accepted | 2026-12-19 |
 | [ADR-0005](./0005-agents-skills-sync-target-and-ownership.md) | SKILL.md 默认同步至跨 Agent 共享目录 `~/.agents/skills` 及所有权隔离 | Accepted | 2026-12-21 |
+| [ADR-0006](./0006-official-mcp-go-sdk-and-transport-security.md) | 采用官方 Go MCP SDK 构建统一网关及传输层安全边界 | Accepted | 2026-12-21 |
+| [ADR-0007](./0007-gateway-dynamic-discovery-and-workspace-roots.md) | 网关动态 Skill 发现与 MCP Roots 工作区授权策略 | Accepted | 2026-12-21 |
+| [ADR-0008](./0008-mcp-stdio-container-passthrough.md) | `mode: mcp-stdio` 容器透传会话模型与 `skill.yaml` 契约扩展 | Accepted | 2026-12-21 |
+| [ADR-0009](./0009-sqlite-audit-log-and-redaction.md) | 纯 Go SQLite 审计日志存储 Schema 与脱敏规范 | Accepted | 2026-12-21 |
 
 ## 状态说明
 
