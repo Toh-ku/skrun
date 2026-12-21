@@ -99,12 +99,16 @@ type DockerBackend struct {
 }
 
 // NewDockerBackend creates a DockerBackend connected to the local container engine socket
-// with automatic API version negotiation enabled.
+// with Docker CLI context discovery and automatic API version negotiation enabled.
 func NewDockerBackend(opts ...DockerOption) (*DockerBackend, error) {
-	cli, err := client.NewClientWithOpts(
+	sdkOpts := []client.Opt{
 		client.FromEnv,
 		client.WithAPIVersionNegotiation(),
-	)
+	}
+	if host := resolveDockerHost(); host != "" {
+		sdkOpts = append(sdkOpts, client.WithHost(host))
+	}
+	cli, err := client.NewClientWithOpts(sdkOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("init docker SDK client: %w", err)
 	}
