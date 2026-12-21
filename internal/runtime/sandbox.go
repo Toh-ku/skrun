@@ -58,12 +58,15 @@ type sandboxBase struct {
 	netDisabled bool
 	workingDir  string
 	hostCfg     *container.HostConfig
+	extraEnv    []string
 }
 
-func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string) (*sandboxBase, error) {
+func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist *allowlistBinding) (*sandboxBase, error) {
 	var (
 		netDisabled bool
 		netMode     container.NetworkMode
+		extraHosts  []string
+		extraEnv    []string
 	)
 	switch skill.Permissions.Network {
 	case "", spec.NetworkNone:
@@ -74,7 +77,13 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string) (*sandboxB
 		netMode = "default"
 	case spec.NetworkAllowlist:
 		// Fail-closed: never silently downgrade domain allowlist to full network access.
-		return nil, fmt.Errorf("skill %q requests network mode %q, which requires the outbound domain-filtering proxy (not enabled); refusing to fall back to unrestricted network", skill.Name, spec.NetworkAllowlist)
+		if allowlist == nil || strings.TrimSpace(allowlist.networkName) == "" {
+			return nil, fmt.Errorf("skill %q requests network mode %q, which requires the outbound domain-filtering proxy (not enabled); refusing to fall back to unrestricted network", skill.Name, spec.NetworkAllowlist)
+		}
+		netDisabled = false
+		netMode = container.NetworkMode(allowlist.networkName)
+		extraHosts = []string{DefaultProxyGatewayHost + ":host-gateway"}
+		extraEnv = append([]string(nil), allowlist.proxyEnv...)
 	default:
 		return nil, fmt.Errorf("unsupported network mode %q", skill.Permissions.Network)
 	}
@@ -119,6 +128,7 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string) (*sandboxB
 
 	hostCfg := &container.HostConfig{
 		NetworkMode:    netMode,
+		ExtraHosts:     extraHosts,
 		CapDrop:        strslice.StrSlice{"ALL"},
 		Privileged:     false,
 		ReadonlyRootfs: true,
@@ -139,13 +149,14 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string) (*sandboxB
 		netDisabled: netDisabled,
 		workingDir:  workingDir,
 		hostCfg:     hostCfg,
+		extraEnv:    extraEnv,
 	}, nil
 }
 
 // buildSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "command" warm-pool containers enforcing ADR-0001 and ADR-0003.
-func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string) (*container.Config, *container.HostConfig, error) {
-	base, err := buildSandboxBase(skill, workspaceHostDir)
+// for mode: "command" warm-pool containers enforcing ADR-0001, ADR-0003, and ADR-0011.
+func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
+	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -153,6 +164,7 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 	stopTimeout := DefaultStopTimeout
 	cfg := &container.Config{
 		Image:           imageRef,
+		Env:             base.extraEnv,
 		Entrypoint:      strslice.StrSlice{"/bin/sh", "-c"},
 		Cmd:             strslice.StrSlice{keepAliveScript},
 		WorkingDir:      base.workingDir,
@@ -172,17 +184,21 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 }
 
 // buildMCPStdioSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "mcp-stdio" attached containers enforcing ADR-0003 and ADR-0008.
-func buildMCPStdioSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, env []string) (*container.Config, *container.HostConfig, error) {
-	base, err := buildSandboxBase(skill, workspaceHostDir)
+// for mode: "mcp-stdio" attached containers enforcing ADR-0003, ADR-0008, and ADR-0011.
+func buildMCPStdioSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, env []string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
+	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	combinedEnv := make([]string, 0, len(base.extraEnv)+len(env))
+	combinedEnv = append(combinedEnv, base.extraEnv...)
+	combinedEnv = append(combinedEnv, env...)
+
 	stopTimeout := DefaultStopTimeout
 	cfg := &container.Config{
 		Image:           imageRef,
-		Env:             env,
+		Env:             combinedEnv,
 		WorkingDir:      base.workingDir,
 		NetworkDisabled: base.netDisabled,
 		Tty:             false,
@@ -243,10 +259,13 @@ func filterAllowedSecrets(skill *spec.SkillSpec, provided map[string]string) []s
 // computeSandboxFingerprint returns a deterministic key summarizing every property
 // that requires recreating a warm-pool container when changed.
 func computeSandboxFingerprint(skill *spec.SkillSpec, imageRef, workspaceHostDir string) string {
+	domains := append([]string(nil), skill.Permissions.AllowedDomains...)
+	sort.Strings(domains)
 	return fmt.Sprintf(
-		"img=%s|net=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f",
+		"img=%s|net=%s|dom=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f",
 		imageRef,
 		skill.Permissions.Network,
+		strings.Join(domains, ","),
 		skill.Permissions.Workspace,
 		workspaceHostDir,
 		skill.Permissions.MemoryMB,
