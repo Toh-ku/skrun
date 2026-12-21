@@ -15,10 +15,13 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/tohku/skrun/internal/audit"
 	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
 
@@ -36,6 +39,13 @@ type cliAuditLogger interface {
 	Count(ctx context.Context) (int64, error)
 }
 
+// cliSecretStore narrows secret.FileVault for CLI secret management and doctor diagnostics.
+type cliSecretStore interface {
+	secret.Store
+	Path() string
+	Stats(ctx context.Context) (secret.VaultStats, error)
+}
+
 type app struct {
 	stdin           io.Reader
 	stdout          io.Writer
@@ -44,6 +54,7 @@ type app struct {
 	newBackend      func() (cliBackend, error)
 	newServeBackend func(idleTTL time.Duration) (cliBackend, error)
 	newAuditLogger  func() (cliAuditLogger, error)
+	newSecretStore  func() (cliSecretStore, error)
 	newGateway      func(cfg gateway.Config) (gateway.Server, error)
 	getwd           func() (string, error)
 	getenv          func(string) (string, bool)
@@ -74,6 +85,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.cmdRemove(ctx, args[1:])
 	case "serve":
 		return a.cmdServe(ctx, args[1:])
+	case "secret", "secrets":
+		return a.cmdSecret(ctx, args[1:])
 	case "audit":
 		return a.cmdAudit(ctx, args[1:])
 	default:
@@ -96,6 +109,7 @@ Commands:
   run        Execute a skill tool inside a sandboxed container
   remove     Uninstall a skill and clean up its synced SKILL.md
   serve      Start the unified MCP gateway (stdio or Streamable HTTP)
+  secret     Manage encrypted secrets and per-skill secret grants
   audit      View local skill invocation audit logs
   version    Print version information
 `)
@@ -164,6 +178,25 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) int {
 				hasFailure = true
 			} else {
 				fmt.Fprintf(a.stdout, "  [OK]   Audit log: %s (%d record(s))\n", al.Path(), count)
+			}
+		}
+	}
+
+	if a.newSecretStore != nil {
+		ss, serr := a.newSecretStore()
+		if serr != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] Secret vault: %v\n", serr)
+			hasFailure = true
+		} else {
+			st, sterr := ss.Stats(ctx)
+			if sterr != nil {
+				fmt.Fprintf(a.stdout, "  [FAIL] Secret vault (%s): %v\n", ss.Path(), sterr)
+				hasFailure = true
+			} else if !st.Exists {
+				fmt.Fprintf(a.stdout, "  [INFO] Secret vault: %s (not initialized; key=%s)\n", st.VaultPath, st.KeyMode)
+			} else {
+				fmt.Fprintf(a.stdout, "  [OK]   Secret vault: %s (%d global, %d skill-scoped, %d grant(s), key=%s)\n",
+					st.VaultPath, st.GlobalSecrets, st.SkillOverrides, st.GrantBindings, st.KeyMode)
 			}
 		}
 	}
@@ -544,8 +577,33 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		workspaceDir = wd
 	}
 
-	// Strictly read only secrets explicitly declared in skill.Permissions.Secrets.
-	secrets := collectAllowedEnvSecrets(skillSpec.Permissions.Secrets, a.getenv)
+	// Strictly resolve only secrets explicitly declared in skill.Permissions.Secrets,
+	// preferring encrypted Secret Broker grants and falling back to host env vars.
+	var secretStore secret.Store
+	if a.newSecretStore != nil && len(skillSpec.Permissions.Secrets) > 0 {
+		ss, serr := a.newSecretStore()
+		if serr != nil {
+			fmt.Fprintf(a.stderr, "error: initialize secret vault: %v\n", serr)
+			return 1
+		}
+		secretStore = ss
+	}
+	secrets, _, serr := secret.ResolveSkillSecrets(ctx, secretStore, skillName, skillSpec.Permissions.Secrets, a.getenv)
+	if serr != nil {
+		a.recordAudit(ctx, audit.Record{
+			Timestamp:  start.UTC(),
+			Caller:     audit.CallerCLI,
+			SkillName:  skillName,
+			ToolName:   toolName,
+			ArgsJSON:   audit.SanitizeArgs(typedArgs, nil),
+			Status:     audit.StatusError,
+			ExitCode:   1,
+			DurationMS: time.Since(start).Milliseconds(),
+			ErrorMsg:   serr.Error(),
+		})
+		fmt.Fprintf(a.stderr, "error: resolve secrets for %q: %v\n", skillName, serr)
+		return 1
+	}
 	secretVals := audit.SecretValues(secrets)
 	sanitizedArgs := audit.SanitizeArgs(typedArgs, secretVals)
 
@@ -791,6 +849,16 @@ func (a *app) cmdServe(ctx context.Context, args []string) int {
 		}
 	}
 
+	var secretStore secret.Store
+	if a.newSecretStore != nil {
+		ss, serr := a.newSecretStore()
+		if serr != nil {
+			fmt.Fprintf(a.stderr, "warning: failed to open secret vault (continuing with env fallback): %v\n", serr)
+		} else {
+			secretStore = ss
+		}
+	}
+
 	gwFactory := a.newGateway
 	if gwFactory == nil {
 		gwFactory = func(cfg gateway.Config) (gateway.Server, error) {
@@ -802,6 +870,7 @@ func (a *app) cmdServe(ctx context.Context, args []string) int {
 		Store:             mgr,
 		Backend:           backend,
 		Audit:             auditLogger,
+		Secrets:           secretStore,
 		WorkspaceDir:      workspaceDir,
 		WorkspaceExplicit: workspaceExplicit,
 		IdleTTL:           idleTTL,
@@ -852,6 +921,356 @@ Examples:
   skrun serve
   skrun serve --workspace /path/to/project
   skrun serve --transport http --addr 127.0.0.1:8765 --token my-local-token
+`)
+}
+
+func (a *app) cmdSecret(ctx context.Context, args []string) int {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		a.printSecretUsage()
+		return 0
+	}
+	if a.newSecretStore == nil {
+		fmt.Fprintln(a.stderr, "error: secret vault is not configured")
+		return 1
+	}
+
+	store, err := a.newSecretStore()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize secret vault: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "set":
+		return a.cmdSecretSet(ctx, store, args[1:])
+	case "list", "ls":
+		return a.cmdSecretList(ctx, store, args[1:])
+	case "grant":
+		return a.cmdSecretGrantRevoke(ctx, store, args[1:], true)
+	case "revoke":
+		return a.cmdSecretGrantRevoke(ctx, store, args[1:], false)
+	case "delete", "rm", "remove":
+		return a.cmdSecretDelete(ctx, store, args[1:])
+	default:
+		fmt.Fprintf(a.stderr, "error: unknown secret subcommand %q\n\n", args[0])
+		a.printSecretUsage()
+		return 1
+	}
+}
+
+func (a *app) cmdSecretSet(ctx context.Context, store cliSecretStore, args []string) int {
+	var (
+		skillName string
+		fromStdin bool
+		key       string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun secret set <KEY> [--skill <name>] [--stdin]")
+			return 0
+		case arg == "--stdin":
+			fromStdin = true
+		case arg == "--skill":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --skill requires a skill name")
+				return 1
+			}
+			i++
+			skillName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--skill="):
+			skillName = strings.TrimSpace(strings.TrimPrefix(arg, "--skill="))
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for secret set: %s\n", arg)
+			return 1
+		default:
+			if key != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument %q (pass secret values via hidden prompt or --stdin, never as CLI args)\n", arg)
+				return 1
+			}
+			key = strings.TrimSpace(arg)
+		}
+	}
+
+	if key == "" {
+		fmt.Fprintln(a.stderr, "error: secret key is required (e.g. skrun secret set GITHUB_TOKEN)")
+		return 1
+	}
+	if err := secret.ValidateKey(key); err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return 1
+	}
+	if skillName != "" {
+		if err := secret.ValidateSkillName(skillName); err != nil {
+			fmt.Fprintf(a.stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+
+	val, err := a.readSecretInput(key, fromStdin)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: read secret value: %v\n", err)
+		return 1
+	}
+	if val == "" {
+		fmt.Fprintln(a.stderr, "error: secret value must not be empty")
+		return 1
+	}
+
+	if skillName != "" {
+		if err := store.SetForSkill(ctx, skillName, key, val); err != nil {
+			fmt.Fprintf(a.stderr, "error: save skill-scoped secret: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "Saved encrypted secret %q scoped exclusively to skill %q.\n", key, skillName)
+		return 0
+	}
+
+	if err := store.Set(ctx, key, val); err != nil {
+		fmt.Fprintf(a.stderr, "error: save global secret: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Saved encrypted global secret %q. Run `skrun secret grant %s --skill <name>` to authorize a skill.\n", key, key)
+	return 0
+}
+
+func (a *app) cmdSecretList(ctx context.Context, store cliSecretStore, args []string) int {
+	var (
+		skillFilter string
+		jsonOut     bool
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun secret list [--skill <name>] [--json]")
+			return 0
+		case arg == "--json":
+			jsonOut = true
+		case arg == "--skill":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --skill requires a skill name")
+				return 1
+			}
+			i++
+			skillFilter = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--skill="):
+			skillFilter = strings.TrimSpace(strings.TrimPrefix(arg, "--skill="))
+		default:
+			fmt.Fprintf(a.stderr, "error: unknown flag or argument for secret list: %s\n", arg)
+			return 1
+		}
+	}
+
+	entries, err := store.List(ctx)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: list secrets: %v\n", err)
+		return 1
+	}
+
+	if skillFilter != "" {
+		var filtered []secret.EntryMeta
+		for _, e := range entries {
+			if e.Scope == "skill:"+skillFilter {
+				filtered = append(filtered, e)
+				continue
+			}
+			for _, g := range e.GrantedSkills {
+				if g == skillFilter {
+					filtered = append(filtered, e)
+					break
+				}
+			}
+		}
+		entries = filtered
+	}
+
+	if jsonOut {
+		if entries == nil {
+			entries = []secret.EntryMeta{}
+		}
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			fmt.Fprintf(a.stderr, "error: encode secret metadata json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(entries) == 0 {
+		fmt.Fprintln(a.stdout, "No secrets stored in vault.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "KEY\tSCOPE\tGRANTED_SKILLS\tUPDATED")
+	for _, e := range entries {
+		grants := "(none)"
+		if len(e.GrantedSkills) > 0 {
+			grants = strings.Join(e.GrantedSkills, ", ")
+		}
+		ts := "-"
+		if !e.UpdatedAt.IsZero() {
+			ts = e.UpdatedAt.UTC().Format("2006-01-02 15:04:05Z")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Key, e.Scope, grants, ts)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) cmdSecretGrantRevoke(ctx context.Context, store cliSecretStore, args []string, isGrant bool) int {
+	action := "grant"
+	if !isGrant {
+		action = "revoke"
+	}
+
+	var (
+		skillName string
+		key       string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintf(a.stdout, "Usage: skrun secret %s <KEY> --skill <name>\n", action)
+			return 0
+		case arg == "--skill":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --skill requires a skill name")
+				return 1
+			}
+			i++
+			skillName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--skill="):
+			skillName = strings.TrimSpace(strings.TrimPrefix(arg, "--skill="))
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for secret %s: %s\n", action, arg)
+			return 1
+		default:
+			if key != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			key = strings.TrimSpace(arg)
+		}
+	}
+
+	if key == "" || skillName == "" {
+		fmt.Fprintf(a.stderr, "error: both <KEY> and --skill <name> are required (e.g. skrun secret %s GITHUB_TOKEN --skill github-mcp)\n", action)
+		return 1
+	}
+
+	if isGrant {
+		if err := store.Grant(ctx, skillName, key); err != nil {
+			fmt.Fprintf(a.stderr, "error: grant secret %q to %q: %v\n", key, skillName, err)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "Granted secret %q to skill %q.\n", key, skillName)
+		return 0
+	}
+
+	if err := store.Revoke(ctx, skillName, key); err != nil {
+		fmt.Fprintf(a.stderr, "error: revoke secret %q from %q: %v\n", key, skillName, err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Revoked secret %q from skill %q.\n", key, skillName)
+	return 0
+}
+
+func (a *app) cmdSecretDelete(ctx context.Context, store cliSecretStore, args []string) int {
+	var (
+		skillName string
+		key       string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun secret delete <KEY> [--skill <name>]")
+			return 0
+		case arg == "--skill":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --skill requires a skill name")
+				return 1
+			}
+			i++
+			skillName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--skill="):
+			skillName = strings.TrimSpace(strings.TrimPrefix(arg, "--skill="))
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for secret delete: %s\n", arg)
+			return 1
+		default:
+			if key != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			key = strings.TrimSpace(arg)
+		}
+	}
+
+	if key == "" {
+		fmt.Fprintln(a.stderr, "error: secret key is required")
+		return 1
+	}
+
+	if skillName != "" {
+		if err := store.DeleteForSkill(ctx, skillName, key); err != nil {
+			fmt.Fprintf(a.stderr, "error: delete skill-scoped secret: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "Deleted secret %q scoped to skill %q.\n", key, skillName)
+		return 0
+	}
+
+	if err := store.Delete(ctx, key); err != nil {
+		fmt.Fprintf(a.stderr, "error: delete global secret: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Deleted global secret %q and cleaned up its grants.\n", key)
+	return 0
+}
+
+func (a *app) readSecretInput(key string, forceStdin bool) (string, error) {
+	if !forceStdin {
+		if f, ok := a.stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			fmt.Fprintf(a.stderr, "Enter secret value for %s: ", key)
+			raw, err := term.ReadPassword(int(f.Fd()))
+			fmt.Fprintln(a.stderr)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimRight(string(raw), "\r\n"), nil
+		}
+	}
+
+	reader := bufio.NewReader(a.stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func (a *app) printSecretUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun secret <subcommand> [arguments]
+
+Subcommands:
+  set <KEY> [--skill <name>] [--stdin]     Store an encrypted secret (hidden prompt or stdin)
+  list [--skill <name>] [--json]           List stored secret metadata (never prints values)
+  grant <KEY> --skill <name>               Authorize a skill to use a global secret
+  revoke <KEY> --skill <name>              Revoke a skill's access to a global secret
+  delete <KEY> [--skill <name>]            Delete a global or skill-scoped secret
+
+Examples:
+  skrun secret set GITHUB_TOKEN
+  skrun secret grant GITHUB_TOKEN --skill github-mcp
+  skrun secret set OPENAI_API_KEY --skill summarizer
+  skrun secret list
 `)
 }
 
@@ -1227,22 +1646,6 @@ func parseDynamicToolArgs(tool *spec.ToolSpec, raw []string, workspaceDir *strin
 func hasInput(t *spec.ToolSpec, name string) bool {
 	_, ok := t.Inputs[name]
 	return ok
-}
-
-func collectAllowedEnvSecrets(allowedKeys []string, getenv func(string) (string, bool)) map[string]string {
-	if len(allowedKeys) == 0 || getenv == nil {
-		return nil
-	}
-	secrets := make(map[string]string, len(allowedKeys))
-	for _, k := range allowedKeys {
-		if val, ok := getenv(k); ok && val != "" {
-			secrets[k] = val
-		}
-	}
-	if len(secrets) == 0 {
-		return nil
-	}
-	return secrets
 }
 
 func isHelpFlag(arg string) bool {

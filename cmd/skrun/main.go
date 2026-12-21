@@ -11,9 +11,10 @@ import (
 	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 )
 
-// version can be overridden at build time via -ldflags "-X main.version=v0.2.0".
+// version can be overridden at build time via -ldflags "-X main.version=v0.3.0".
 var version = "0.2.0"
 
 func main() {
@@ -38,6 +39,9 @@ func main() {
 		},
 		newAuditLogger: func() (cliAuditLogger, error) {
 			return audit.NewSQLiteLogger()
+		},
+		newSecretStore: func() (cliSecretStore, error) {
+			return secret.NewFileVault()
 		},
 		newGateway: func(cfg gateway.Config) (gateway.Server, error) {
 			return gateway.NewUnifiedServer(cfg)

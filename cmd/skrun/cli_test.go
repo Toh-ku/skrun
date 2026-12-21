@@ -16,6 +16,7 @@ import (
 	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
 
@@ -81,6 +82,12 @@ func newTestApp(t *testing.T, stdin string, backend cliBackend, env map[string]s
 		newAuditLogger: func() (cliAuditLogger, error) {
 			return audit.NewSQLiteLogger(audit.WithHomeDir(skrunHome))
 		},
+		newSecretStore: func() (cliSecretStore, error) {
+			return secret.NewFileVault(secret.WithHomeDir(skrunHome), secret.WithGetenv(func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			}))
+		},
 		getwd: func() (string, error) {
 			return workDir, nil
 		},
@@ -116,6 +123,9 @@ func TestCLI_Doctor(t *testing.T) {
 		}
 		if !strings.Contains(stdout.String(), "[OK]   Audit log:") {
 			t.Errorf("expected audit log status in doctor output: %s", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "Secret vault:") {
+			t.Errorf("expected secret vault status in doctor output: %s", stdout.String())
 		}
 	})
 
@@ -173,6 +183,11 @@ func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
 		},
 		newAuditLogger: func() (cliAuditLogger, error) {
 			return audit.NewSQLiteLogger(audit.WithHomeDir(skrunHome))
+		},
+		newSecretStore: func() (cliSecretStore, error) {
+			return secret.NewFileVault(secret.WithHomeDir(skrunHome), secret.WithGetenv(func(string) (string, bool) {
+				return "", false
+			}))
 		},
 		getwd: func() (string, error) {
 			return workDir, nil
@@ -595,4 +610,109 @@ func TestCLI_ServeOptionsTransportsAndFailOpenAudit(t *testing.T) {
 			t.Errorf("expected dynamic tools label in list output:\n%s", stdout.String())
 		}
 	})
+}
+
+func TestCLI_SecretBrokerLifecycleAndIsolation(t *testing.T) {
+	skillDir := t.TempDir()
+	manifest := `
+name: sec-demo
+version: 1.0.0
+image: alpine:3.20
+permissions:
+  network: none
+  workspace: none
+  secrets:
+    - GITHUB_TOKEN
+    - EXTRA_KEY
+tools:
+  - name: check
+    command: ["echo", "ok"]
+`
+	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, registry.WorkflowFilename), []byte("# Sec Demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := &stubBackend{}
+	a, stdout, stderr, _, _ := newTestApp(t, "", backend, nil)
+
+	if code := a.run(context.Background(), []string{"install", "-y", skillDir}); code != 0 {
+		t.Fatalf("install failed: %s", stderr.String())
+	}
+
+	// 1. Set global secret via stdin (never echoed).
+	const rawTok = "ghp_brokerSecretValue_777"
+	a.stdin = strings.NewReader(rawTok + "\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"secret", "set", "GITHUB_TOKEN", "--stdin"}); code != 0 {
+		t.Fatalf("secret set failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), rawTok) || strings.Contains(stderr.String(), rawTok) {
+		t.Fatal("secret set leaked plaintext value")
+	}
+
+	// 2. Before grant, `skrun run` must NOT receive ungranted global secret.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
+		t.Fatalf("run before grant failed: %s", stderr.String())
+	}
+	if len(backend.lastReq.Secrets) != 0 {
+		t.Fatalf("ungranted skill must not receive global secret, got %#v", backend.lastReq.Secrets)
+	}
+
+	// 3. Grant global secret + set skill-scoped EXTRA_KEY -> both injected cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"secret", "grant", "GITHUB_TOKEN", "--skill", "sec-demo"}); code != 0 {
+		t.Fatalf("secret grant failed: %s", stderr.String())
+	}
+	a.stdin = strings.NewReader("scoped-extra-val\n")
+	if code := a.run(context.Background(), []string{"secret", "set", "EXTRA_KEY", "--skill", "sec-demo", "--stdin"}); code != 0 {
+		t.Fatalf("secret set --skill failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
+		t.Fatalf("run after grant failed: %s", stderr.String())
+	}
+	want := map[string]string{
+		"GITHUB_TOKEN": rawTok,
+		"EXTRA_KEY":    "scoped-extra-val",
+	}
+	if !reflect.DeepEqual(backend.lastReq.Secrets, want) {
+		t.Errorf("Secrets = %#v, want %#v", backend.lastReq.Secrets, want)
+	}
+
+	// 4. `skrun secret list --json` shows metadata only and NEVER leaks values.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"secret", "list", "--skill", "sec-demo", "--json"}); code != 0 {
+		t.Fatalf("secret list --json failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), rawTok) || strings.Contains(stdout.String(), "scoped-extra-val") {
+		t.Fatalf("secret list leaked plaintext values:\n%s", stdout.String())
+	}
+	var metas []secret.EntryMeta
+	if err := json.Unmarshal(stdout.Bytes(), &metas); err != nil || len(metas) != 2 {
+		t.Fatalf("expected 2 secret entries for sec-demo, err=%v metas=%+v", err, metas)
+	}
+
+	// 5. Revoke & delete remove access cleanly.
+	if code := a.run(context.Background(), []string{"secret", "revoke", "GITHUB_TOKEN", "--skill", "sec-demo"}); code != 0 {
+		t.Fatalf("secret revoke failed: %s", stderr.String())
+	}
+	if code := a.run(context.Background(), []string{"secret", "delete", "EXTRA_KEY", "--skill", "sec-demo"}); code != 0 {
+		t.Fatalf("secret delete --skill failed: %s", stderr.String())
+	}
+	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
+		t.Fatalf("run after revoke failed: %s", stderr.String())
+	}
+	if len(backend.lastReq.Secrets) != 0 {
+		t.Errorf("expected zero secrets after revoke+delete, got %#v", backend.lastReq.Secrets)
+	}
 }
