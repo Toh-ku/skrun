@@ -15,6 +15,10 @@
 | [ADR-0007](./0007-gateway-dynamic-discovery-and-workspace-roots.md) | 网关动态 Skill 发现与 MCP Roots 工作区授权策略 | Accepted | 2026-12-21 |
 | [ADR-0008](./0008-mcp-stdio-container-passthrough.md) | `mode: mcp-stdio` 容器透传会话模型与 `skill.yaml` 契约扩展 | Accepted | 2026-12-21 |
 | [ADR-0009](./0009-sqlite-audit-log-and-redaction.md) | 纯 Go SQLite 审计日志存储 Schema 与脱敏规范 | Accepted | 2026-12-21 |
+| [ADR-0010](./0010-secret-broker-encryption-and-skill-grants.md) | Secret Broker 本地加密存储与按 Skill 显式授权模型 | Accepted | 2026-12-21 |
+| [ADR-0011](./0011-egress-allowlist-proxy-and-ssrf-defense.md) | 域名白名单出站代理（`network: allowlist`）与容器防绕过/防 SSRF 网络模型 | Accepted | 2026-12-21 |
+| [ADR-0012](./0012-client-connect-mcp-config-injection.md) | `skrun client connect` 多客户端 MCP 配置无损注入与回滚策略 | Accepted | 2026-12-21 |
+| [ADR-0013](./0013-bubble-tea-embedded-tui-architecture.md) | 基于 Bubble Tea 的单二进制内嵌 TUI 管理面板（`skrun ui`）架构边界 | Accepted | 2026-12-21 |
 
 ## 状态说明
 
