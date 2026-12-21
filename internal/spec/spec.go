@@ -74,7 +74,8 @@ type SkillSpec struct {
 	Description string      `yaml:"description" json:"description"`
 	Image       string      `yaml:"image" json:"image"`
 	Digest      string      `yaml:"digest,omitempty" json:"digest,omitempty"`
-	Mode        string      `yaml:"mode,omitempty" json:"mode,omitempty"` // "command" (default) or "mcp-stdio"
+	Mode        string      `yaml:"mode,omitempty" json:"mode,omitempty"`       // "command" (default) or "mcp-stdio"
+	Command     []string    `yaml:"command,omitempty" json:"command,omitempty"` // optional argv override for "mcp-stdio" mode
 	Permissions Permissions `yaml:"permissions" json:"permissions"`
 	Tools       []ToolSpec  `yaml:"tools,omitempty" json:"tools,omitempty"`
 }
@@ -177,8 +178,19 @@ func (s *SkillSpec) Validate() error {
 		return err
 	}
 
-	if s.Mode == ModeCommand && len(s.Tools) == 0 {
-		return errors.New("command-mode skill must declare at least one tool")
+	if s.Mode == ModeCommand {
+		if len(s.Command) > 0 {
+			return fmt.Errorf("top-level command is only valid when mode is %q (declare command per tool in %q mode)", ModeMCPStdio, ModeCommand)
+		}
+		if len(s.Tools) == 0 {
+			return errors.New("command-mode skill must declare at least one tool")
+		}
+	}
+
+	if s.Mode == ModeMCPStdio && len(s.Command) > 0 {
+		if err := validateStaticCommand(s.Command); err != nil {
+			return fmt.Errorf("invalid top-level command: %w", err)
+		}
 	}
 
 	seenTools := make(map[string]struct{}, len(s.Tools))
@@ -320,6 +332,24 @@ func validateTool(t *ToolSpec, mode string, skillWorkspace WorkspaceAccess) erro
 		}
 	}
 
+	return nil
+}
+
+func validateStaticCommand(cmd []string) error {
+	if len(cmd) == 0 {
+		return errors.New("command must not be empty")
+	}
+	if strings.TrimSpace(cmd[0]) == "" {
+		return errors.New("command executable (argv[0]) must not be empty")
+	}
+	for i, arg := range cmd {
+		if strings.ContainsRune(arg, '\x00') {
+			return fmt.Errorf("argv[%d] must not contain NUL byte", i)
+		}
+	}
+	if isUnsafeShellEval(cmd) {
+		return errors.New("interpolating template variables into a shell '-c' command string is forbidden; pass arguments as distinct argv elements")
+	}
 	return nil
 }
 

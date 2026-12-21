@@ -176,6 +176,30 @@ permissions:
 			t.Errorf("Mode = %q, want %q", s.Mode, ModeMCPStdio)
 		}
 	})
+
+	t.Run("allows mcp-stdio skill with optional top-level command override", func(t *testing.T) {
+		raw := `
+name: fs-mcp
+image: node:22-alpine
+mode: mcp-stdio
+command:
+  - npx
+  - -y
+  - "@modelcontextprotocol/server-filesystem"
+  - /workspace
+permissions:
+  network: none
+  workspace: ro
+`
+		s, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse mcp-stdio with command failed: %v", err)
+		}
+		want := []string{"npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"}
+		if !reflect.DeepEqual(s.Command, want) {
+			t.Errorf("Command = %#v, want %#v", s.Command, want)
+		}
+	})
 }
 
 func TestParse_ValidationErrors(t *testing.T) {
@@ -363,6 +387,39 @@ tools:
     command: ["echo", "{{.count}}"]
 `,
 			wantSub: "invalid default value",
+		},
+		{
+			name: "top-level command rejected in command mode",
+			yaml: `
+name: demo
+image: alpine:3.20
+mode: command
+command: ["echo", "hi"]
+tools:
+  - name: say
+    command: ["echo", "hi"]
+`,
+			wantSub: "top-level command is only valid when mode is \"mcp-stdio\"",
+		},
+		{
+			name: "mcp-stdio empty executable rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+mode: mcp-stdio
+command: ["   ", "--flag"]
+`,
+			wantSub: "argv[0]) must not be empty",
+		},
+		{
+			name: "mcp-stdio unsafe shell template rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+mode: mcp-stdio
+command: ["sh", "-c", "run {{.arg}}"]
+`,
+			wantSub: "shell '-c' command string is forbidden",
 		},
 	}
 

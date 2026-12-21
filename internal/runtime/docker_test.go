@@ -56,8 +56,11 @@ type fakeDockerClient struct {
 	execSeq   int64
 	execs     map[string]fakeExecRecord
 
-	execHandler func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
-	closed      bool
+	execHandler   func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
+	attachHandler func(containerID string, opts container.AttachOptions, stdin io.Reader, stdout, stderr io.Writer)
+	attachErr     error
+	startErr      error
+	closed        bool
 }
 
 func newFakeDockerClient() *fakeDockerClient {
@@ -146,12 +149,57 @@ func (f *fakeDockerClient) ContainerCreate(
 	return container.CreateResponse{ID: id}, nil
 }
 
+func (f *fakeDockerClient) ContainerAttach(ctx context.Context, containerID string, options container.AttachOptions) (types.HijackedResponse, error) {
+	f.mu.Lock()
+	_, ok := f.containers[containerID]
+	handler := f.attachHandler
+	attachErr := f.attachErr
+	f.mu.Unlock()
+	if !ok {
+		return types.HijackedResponse{}, errdefs.NotFound(fmt.Errorf("no such container: %s", containerID))
+	}
+	if attachErr != nil {
+		return types.HijackedResponse{}, attachErr
+	}
+
+	serverConn, clientConn := net.Pipe()
+	var writeMu sync.Mutex
+	safeServer := &lockedWriter{mu: &writeMu, w: serverConn}
+	stdoutW := stdcopy.NewStdWriter(safeServer, stdcopy.Stdout)
+	stderrW := stdcopy.NewStdWriter(safeServer, stdcopy.Stderr)
+
+	go func() {
+		defer serverConn.Close()
+		if handler != nil {
+			handler(containerID, options, serverConn, stdoutW, stderrW)
+			return
+		}
+		_, _ = io.Copy(io.Discard, serverConn)
+	}()
+
+	return types.NewHijackedResponse(clientConn, "application/vnd.docker.multiplexed-stream"), nil
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
+}
+
 func (f *fakeDockerClient) ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st, ok := f.containers[containerID]
 	if !ok {
 		return errdefs.NotFound(fmt.Errorf("no such container: %s", containerID))
+	}
+	if f.startErr != nil {
+		return f.startErr
 	}
 	st.running = true
 	return nil
