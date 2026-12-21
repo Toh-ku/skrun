@@ -1,0 +1,293 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tohku/skrun/internal/registry"
+	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/spec"
+)
+
+type stubBackend struct {
+	healthErr error
+	info      *runtime.EngineInfo
+
+	lastSkill *spec.SkillSpec
+	lastReq   runtime.InvokeRequest
+	invokeRes *runtime.InvokeResult
+	invokeErr error
+	closed    bool
+}
+
+func (s *stubBackend) HealthCheck(ctx context.Context) error {
+	return s.healthErr
+}
+
+func (s *stubBackend) InspectEngine(ctx context.Context) (*runtime.EngineInfo, error) {
+	if s.healthErr != nil {
+		return nil, s.healthErr
+	}
+	return s.info, nil
+}
+
+func (s *stubBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
+	s.lastSkill = skill
+	s.lastReq = req
+	if s.invokeErr != nil {
+		return nil, s.invokeErr
+	}
+	if s.invokeRes != nil {
+		return s.invokeRes, nil
+	}
+	return &runtime.InvokeResult{ExitCode: 0}, nil
+}
+
+func (s *stubBackend) Close() error {
+	s.closed = true
+	return nil
+}
+
+func newTestApp(t *testing.T, stdin string, backend cliBackend, env map[string]string) (*app, *bytes.Buffer, *bytes.Buffer, string, string) {
+	t.Helper()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	workDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+	a := &app{
+		stdin:  strings.NewReader(stdin),
+		stdout: &stdout,
+		stderr: &stderr,
+		newManager: func() (*registry.Manager, error) {
+			return registry.NewManager(
+				registry.WithHomeDir(skrunHome),
+				registry.WithAgentsSkillsDir(agentsDir),
+			)
+		},
+		newBackend: func() (cliBackend, error) {
+			return backend, nil
+		},
+		getwd: func() (string, error) {
+			return workDir, nil
+		},
+		getenv: func(k string) (string, bool) {
+			v, ok := env[k]
+			return v, ok
+		},
+	}
+	return a, &stdout, &stderr, skrunHome, agentsDir
+}
+
+func TestCLI_Doctor(t *testing.T) {
+	t.Run("healthy engine and agent sync target", func(t *testing.T) {
+		backend := &stubBackend{
+			info: &runtime.EngineInfo{
+				ServerVersion: "29.10.2",
+				APIVersion:    "1.57",
+				OSType:        "linux",
+				Architecture:  "amd64",
+			},
+		}
+		a, stdout, _, _, _ := newTestApp(t, "", backend, nil)
+
+		code := a.run(context.Background(), []string{"doctor"})
+		if code != 0 {
+			t.Fatalf("doctor exit code = %d, want 0; out=%s", code, stdout.String())
+		}
+		if !backend.closed {
+			t.Error("expected backend.Close() to be called")
+		}
+		if !strings.Contains(stdout.String(), "29.10.2 (API 1.57, linux/amd64)") {
+			t.Errorf("unexpected doctor output: %s", stdout.String())
+		}
+	})
+
+	t.Run("unreachable engine returns non-zero", func(t *testing.T) {
+		backend := &stubBackend{healthErr: errors.New("daemon not running")}
+		a, stdout, _, _, _ := newTestApp(t, "", backend, nil)
+
+		code := a.run(context.Background(), []string{"doctor"})
+		if code != 1 {
+			t.Fatalf("doctor exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stdout.String(), "[FAIL] Container engine") {
+			t.Errorf("expected FAIL indicator in output: %s", stdout.String())
+		}
+	})
+}
+
+func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
+	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
+	backend := &stubBackend{
+		invokeRes: &runtime.InvokeResult{
+			Stdout:   `{"format":{"duration":"12.5"}}` + "\n",
+			Stderr:   "info: probed\n",
+			ExitCode: 0,
+		},
+	}
+
+	// 1. Declining interactive confirmation cancels installation cleanly.
+	aCancel, outCancel, _, skrunHome, agentsDir := newTestApp(t, "n\n", backend, nil)
+	if code := aCancel.run(context.Background(), []string{"install", mediaKitDir}); code != 1 {
+		t.Fatalf("cancelled install code = %d, want 1", code)
+	}
+	if !strings.Contains(outCancel.String(), "Installation cancelled.") {
+		t.Errorf("expected cancellation notice, got: %s", outCancel.String())
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("cancelled install must not write synced files, err = %v", err)
+	}
+
+	// 2. Confirming with --yes installs and syncs SKILL.md into ~/.agents/skills.
+	var stdout, stderr bytes.Buffer
+	workDir := t.TempDir()
+	a := &app{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		newManager: func() (*registry.Manager, error) {
+			return registry.NewManager(
+				registry.WithHomeDir(skrunHome),
+				registry.WithAgentsSkillsDir(agentsDir),
+			)
+		},
+		newBackend: func() (cliBackend, error) {
+			return backend, nil
+		},
+		getwd: func() (string, error) {
+			return workDir, nil
+		},
+		getenv: func(k string) (string, bool) { return "", false },
+	}
+
+	if code := a.run(context.Background(), []string{"install", mediaKitDir, "--yes"}); code != 0 {
+		t.Fatalf("install --yes failed (code=%d): stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Installed skill \"media-kit\"") {
+		t.Errorf("unexpected install output: %s", stdout.String())
+	}
+
+	// 3. `skrun list` shows the installed skill.
+	stdout.Reset()
+	if code := a.run(context.Background(), []string{"list"}); code != 0 {
+		t.Fatalf("list failed (code=%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "media-kit") || !strings.Contains(stdout.String(), "rw") {
+		t.Errorf("unexpected list output: %s", stdout.String())
+	}
+
+	// 4. `skrun run` coerces dynamic flags, passes workspace & timeout, and forwards stdout/stderr.
+	stdout.Reset()
+	stderr.Reset()
+	customWS := t.TempDir()
+	code := a.run(context.Background(), []string{
+		"run", "media-kit", "to_gif",
+		"--input", "clips/demo.mp4",
+		"--output=out/demo.gif",
+		"--duration", "5",
+		"--workspace", customWS,
+		"--timeout", "45s",
+	})
+	if code != 0 {
+		t.Fatalf("run failed (code=%d): stderr=%s", code, stderr.String())
+	}
+	if !backend.closed {
+		t.Error("expected backend.Close() after run")
+	}
+	if stdout.String() != "{\"format\":{\"duration\":\"12.5\"}}\n" {
+		t.Errorf("stdout = %q", stdout.String())
+	}
+	if stderr.String() != "info: probed\n" {
+		t.Errorf("stderr = %q", stderr.String())
+	}
+	if backend.lastReq.WorkspaceDir != customWS || backend.lastReq.Timeout != 45*time.Second {
+		t.Errorf("unexpected InvokeRequest workspace/timeout: %+v", backend.lastReq)
+	}
+	wantArgs := map[string]any{
+		"input":    "clips/demo.mp4",
+		"output":   "out/demo.gif",
+		"duration": int64(5),
+	}
+	if !reflect.DeepEqual(backend.lastReq.Args, wantArgs) {
+		t.Errorf("Args = %#v, want %#v", backend.lastReq.Args, wantArgs)
+	}
+
+	// 5. Non-zero container exit code propagates faithfully.
+	backend.invokeRes = &runtime.InvokeResult{Stderr: "bad video\n", ExitCode: 42}
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "media-kit", "probe_video", "--input", "bad.mp4"}); code != 42 {
+		t.Fatalf("expected propagated exit code 42, got %d", code)
+	}
+
+	// 6. `skrun remove` cleans up local state and synced SKILL.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"remove", "media-kit"}); code != 0 {
+		t.Fatalf("remove failed (code=%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected synced media-kit directory to be cleaned up, err = %v", err)
+	}
+}
+
+func TestCLI_RunSecretWhitelistAndBooleanFlags(t *testing.T) {
+	skillDir := t.TempDir()
+	manifest := `
+name: flag-skill
+version: 0.1.0
+image: alpine:3.20
+permissions:
+  network: none
+  workspace: none
+  secrets:
+    - ALLOWED_API_KEY
+tools:
+  - name: check
+    inputs:
+      verbose:
+        type: boolean
+        default: false
+      msg:
+        type: string
+        required: true
+    command: ["echo", "{{.msg}}"]
+`
+	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, registry.WorkflowFilename), []byte("# Flag Skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := &stubBackend{}
+	env := map[string]string{
+		"ALLOWED_API_KEY": "secret-123",
+		"HOST_SSH_SECRET": "must-not-be-read",
+	}
+	a, _, stderr, _, _ := newTestApp(t, "", backend, env)
+
+	if code := a.run(context.Background(), []string{"install", "-y", skillDir}); code != 0 {
+		t.Fatalf("install failed: %s", stderr.String())
+	}
+
+	code := a.run(context.Background(), []string{"run", "flag-skill", "check", "--verbose", "--msg", "hello"})
+	if code != 0 {
+		t.Fatalf("run failed (code=%d): %s", code, stderr.String())
+	}
+	if backend.lastReq.Args["verbose"] != true || backend.lastReq.Args["msg"] != "hello" {
+		t.Errorf("unexpected parsed args: %#v", backend.lastReq.Args)
+	}
+	wantSecrets := map[string]string{"ALLOWED_API_KEY": "secret-123"}
+	if !reflect.DeepEqual(backend.lastReq.Secrets, wantSecrets) {
+		t.Errorf("Secrets = %#v, want strictly whitelisted %#v", backend.lastReq.Secrets, wantSecrets)
+	}
+}

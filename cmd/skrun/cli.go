@@ -1,0 +1,678 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/tohku/skrun/internal/registry"
+	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/spec"
+)
+
+// cliBackend narrows runtime.DockerBackend so CLI commands remain cleanly testable.
+type cliBackend interface {
+	runtime.RuntimeBackend
+	InspectEngine(ctx context.Context) (*runtime.EngineInfo, error)
+}
+
+type app struct {
+	stdin      io.Reader
+	stdout     io.Writer
+	stderr     io.Writer
+	newManager func() (*registry.Manager, error)
+	newBackend func() (cliBackend, error)
+	getwd      func() (string, error)
+	getenv     func(string) (string, bool)
+}
+
+func (a *app) run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		a.printUsage()
+		return 0
+	}
+
+	switch args[0] {
+	case "version", "-v", "--version":
+		fmt.Fprintf(a.stdout, "skrun %s\n", version)
+		return 0
+	case "help", "-h", "--help":
+		a.printUsage()
+		return 0
+	case "doctor":
+		return a.cmdDoctor(ctx, args[1:])
+	case "install":
+		return a.cmdInstall(ctx, args[1:])
+	case "list", "ls":
+		return a.cmdList(ctx, args[1:])
+	case "run":
+		return a.cmdRun(ctx, args[1:])
+	case "remove", "rm", "uninstall":
+		return a.cmdRemove(ctx, args[1:])
+	case "serve":
+		fmt.Fprintln(a.stdout, "skrun serve: unified MCP gateway is planned for v0.2.0")
+		return 0
+	case "audit":
+		fmt.Fprintln(a.stdout, "skrun audit: local SQLite invocation audit log is planned for v0.2.0")
+		return 0
+	default:
+		fmt.Fprintf(a.stderr, "unknown command: %s\n\n", args[0])
+		a.printUsage()
+		return 1
+	}
+}
+
+func (a *app) printUsage() {
+	fmt.Fprint(a.stdout, `skrun — Containerized Agent Skill Runtime & Unified MCP Gateway
+
+Usage:
+  skrun <command> [arguments]
+
+Commands:
+  doctor     Check local container engine (Docker/Podman/OrbStack) and agent sync setup
+  install    Install a skill, review permissions, and sync SKILL.md to ~/.agents/skills
+  list       List locally installed skills
+  run        Execute a skill tool inside a sandboxed container
+  remove     Uninstall a skill and clean up its synced SKILL.md
+  serve      Start the unified MCP gateway (planned for v0.2.0)
+  audit      View local skill invocation audit logs (planned for v0.2.0)
+  version    Print version information
+`)
+}
+
+func (a *app) cmdDoctor(ctx context.Context, args []string) int {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		fmt.Fprintln(a.stdout, "Usage: skrun doctor")
+		return 0
+	}
+
+	hasFailure := false
+	fmt.Fprintln(a.stdout, "skrun environment diagnostics:")
+
+	backend, err := a.newBackend()
+	if err != nil {
+		fmt.Fprintf(a.stdout, "  [FAIL] Container engine client: %v\n", err)
+		hasFailure = true
+	} else {
+		defer backend.Close()
+		if err := backend.HealthCheck(ctx); err != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] Container engine: %v\n", err)
+			hasFailure = true
+		} else if info, ierr := backend.InspectEngine(ctx); ierr == nil && info != nil {
+			fmt.Fprintf(a.stdout, "  [OK]   Container engine: %s (API %s, %s/%s)\n",
+				info.ServerVersion, info.APIVersion, info.OSType, info.Architecture)
+		} else {
+			fmt.Fprintln(a.stdout, "  [OK]   Container engine: connected")
+		}
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stdout, "  [FAIL] State store: %v\n", err)
+		hasFailure = true
+	} else {
+		installed, lerr := mgr.ListInstalled(ctx)
+		if lerr != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] State store (%s): %v\n", mgr.HomeDir(), lerr)
+			hasFailure = true
+		} else {
+			fmt.Fprintf(a.stdout, "  [OK]   State store: %s (%d skill(s) installed)\n", mgr.HomeDir(), len(installed))
+		}
+
+		for _, st := range mgr.CheckClients() {
+			if st.Exists {
+				fmt.Fprintf(a.stdout, "  [OK]   Agent sync target (%s): %s\n", st.ID, st.SkillsDir)
+			} else {
+				fmt.Fprintf(a.stdout, "  [INFO] Agent sync target (%s): %s (will be created on first install)\n", st.ID, st.SkillsDir)
+			}
+		}
+	}
+
+	if hasFailure {
+		return 1
+	}
+	return 0
+}
+
+func (a *app) cmdInstall(ctx context.Context, args []string) int {
+	var (
+		yes    bool
+		force  bool
+		tapDir string
+		target string
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprint(a.stdout, `Usage:
+  skrun install [-y|--yes] [-f|--force] [--tap <dir>] <path-or-name>
+
+Options:
+  -y, --yes         Skip interactive permission confirmation
+  -f, --force       Overwrite an existing unmanaged SKILL.md in ~/.agents/skills
+      --tap <dir>   Local tap directory for resolving skill names (defaults to ./examples if present)
+`)
+			return 0
+		case arg == "-y" || arg == "--yes":
+			yes = true
+		case arg == "-f" || arg == "--force":
+			force = true
+		case arg == "--tap":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --tap requires a directory path")
+				return 1
+			}
+			i++
+			tapDir = args[i]
+		case strings.HasPrefix(arg, "--tap="):
+			tapDir = strings.TrimPrefix(arg, "--tap=")
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for install: %s\n", arg)
+			return 1
+		default:
+			if target != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			target = arg
+		}
+	}
+
+	if target == "" {
+		fmt.Fprintln(a.stderr, "error: skill path or name is required (e.g. skrun install ./examples/media-kit)")
+		return 1
+	}
+
+	if tapDir == "" {
+		if wd, err := a.getwd(); err == nil {
+			candidate := filepath.Join(wd, "examples")
+			if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
+				tapDir = candidate
+			}
+		}
+	}
+
+	reg := registry.NewLocalTapRegistry(tapDir)
+	pkg, err := reg.Fetch(ctx, target)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return 1
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	a.printPermissionSummary(pkg, mgr.CheckClients())
+
+	if !yes {
+		fmt.Fprint(a.stdout, "Proceed with installation? [y/N]: ")
+		reader := bufio.NewReader(a.stdin)
+		line, rerr := reader.ReadString('\n')
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			fmt.Fprintf(a.stderr, "error: read confirmation: %v\n", rerr)
+			return 1
+		}
+		answer := strings.ToLower(strings.TrimSpace(line))
+		if answer != "y" && answer != "yes" {
+			fmt.Fprintln(a.stdout, "Installation cancelled.")
+			return 1
+		}
+	}
+
+	installed, err := mgr.Install(ctx, pkg, registry.InstallOptions{
+		Force:  force,
+		Source: pkg.Source,
+	})
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: install skill %q: %v\n", pkg.Spec.Name, err)
+		return 1
+	}
+
+	fmt.Fprintf(a.stdout, "Installed skill %q (v%s) to %s\n",
+		installed.Package.Spec.Name, installed.Package.Spec.Version, installed.InstallDir)
+	for _, st := range installed.Meta.SyncedTargets {
+		fmt.Fprintf(a.stdout, "Synced %s (%s) -> %s\n", registry.WorkflowFilename, st.Client, st.Path)
+	}
+	return 0
+}
+
+func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []registry.ClientStatus) {
+	s := pkg.Spec
+	fmt.Fprintf(a.stdout, "Skill:       %s", s.Name)
+	if s.Version != "" {
+		fmt.Fprintf(a.stdout, " (v%s)", s.Version)
+	}
+	fmt.Fprintln(a.stdout)
+	if s.Description != "" {
+		fmt.Fprintf(a.stdout, "Description: %s\n", s.Description)
+	}
+	fmt.Fprintf(a.stdout, "Image:       %s\n", s.Image)
+	if s.Digest != "" {
+		fmt.Fprintf(a.stdout, "Digest:      %s\n", s.Digest)
+	}
+	fmt.Fprintf(a.stdout, "Mode:        %s\n", s.Mode)
+	fmt.Fprintln(a.stdout, "Permissions:")
+	if s.Permissions.Network == spec.NetworkAllowlist {
+		fmt.Fprintf(a.stdout, "  Network:   %s (%s)\n", s.Permissions.Network, strings.Join(s.Permissions.AllowedDomains, ", "))
+	} else {
+		fmt.Fprintf(a.stdout, "  Network:   %s\n", s.Permissions.Network)
+	}
+	fmt.Fprintf(a.stdout, "  Workspace: %s\n", s.Permissions.Workspace)
+	fmt.Fprintf(a.stdout, "  Resources: %d MB RAM, %.2g CPUs\n", s.Permissions.MemoryMB, s.Permissions.CPUs)
+	if len(s.Permissions.Secrets) == 0 {
+		fmt.Fprintln(a.stdout, "  Secrets:   (none)")
+	} else {
+		fmt.Fprintf(a.stdout, "  Secrets:   %s\n", strings.Join(s.Permissions.Secrets, ", "))
+	}
+
+	if len(s.Tools) > 0 {
+		fmt.Fprintln(a.stdout, "Tools:")
+		for _, t := range s.Tools {
+			if t.Description != "" {
+				fmt.Fprintf(a.stdout, "  - %s: %s\n", t.Name, t.Description)
+			} else {
+				fmt.Fprintf(a.stdout, "  - %s\n", t.Name)
+			}
+		}
+	}
+
+	if len(clients) > 0 {
+		fmt.Fprintln(a.stdout, "Workflow sync targets:")
+		for _, c := range clients {
+			fmt.Fprintf(a.stdout, "  - %s: %s\n", c.ID, filepath.Join(c.SkillsDir, s.Name, registry.WorkflowFilename))
+		}
+	}
+	fmt.Fprintln(a.stdout)
+}
+
+func (a *app) cmdList(ctx context.Context, args []string) int {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		fmt.Fprintln(a.stdout, "Usage: skrun list")
+		return 0
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	installed, err := mgr.ListInstalled(ctx)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: list installed skills: %v\n", err)
+		return 1
+	}
+	if len(installed) == 0 {
+		fmt.Fprintln(a.stdout, "No skills installed. Try: skrun install ./examples/media-kit")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tVERSION\tMODE\tNETWORK\tWORKSPACE\tTOOLS")
+	for _, item := range installed {
+		s := item.Package.Spec
+		ver := s.Version
+		if ver == "" {
+			ver = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\n",
+			s.Name, ver, s.Mode, s.Permissions.Network, s.Permissions.Workspace, len(s.Tools))
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) cmdRemove(ctx context.Context, args []string) int {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		fmt.Fprintln(a.stdout, "Usage: skrun remove <skill-name>")
+		if len(args) == 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", args[1])
+		return 1
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	name := args[0]
+	if err := mgr.Uninstall(ctx, name); err != nil {
+		fmt.Fprintf(a.stderr, "error: remove skill %q: %v\n", name, err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Removed skill %q and cleaned up synced %s.\n", name, registry.WorkflowFilename)
+	return 0
+}
+
+func (a *app) cmdRun(ctx context.Context, args []string) int {
+	var (
+		workspaceDir string
+		timeout      time.Duration
+		skillName    string
+		toolName     string
+		toolRawArgs  []string
+	)
+
+	// Parse run-level flags before <skill> <tool>, preserving all flags after <tool>
+	// for the tool itself.
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if skillName == "" && isHelpFlag(arg) {
+			a.printRunUsage()
+			return 0
+		}
+		if skillName == "" && strings.HasPrefix(arg, "-") {
+			next, err := parseRunGlobalFlag(args, i, &workspaceDir, &timeout)
+			if err != nil {
+				fmt.Fprintf(a.stderr, "error: %v\n", err)
+				return 1
+			}
+			i = next
+			continue
+		}
+		if skillName == "" {
+			skillName = arg
+			i++
+			continue
+		}
+		if toolName == "" {
+			if isHelpFlag(arg) {
+				break
+			}
+			toolName = arg
+			i++
+			toolRawArgs = args[i:]
+			break
+		}
+	}
+
+	if skillName == "" {
+		a.printRunUsage()
+		return 1
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	installed, err := mgr.GetInstalled(ctx, skillName)
+	if err != nil {
+		if errors.Is(err, registry.ErrSkillNotInstalled) {
+			fmt.Fprintf(a.stderr, "error: skill %q is not installed (run `skrun install <path-or-name>` first)\n", skillName)
+			return 1
+		}
+		fmt.Fprintf(a.stderr, "error: load skill %q: %v\n", skillName, err)
+		return 1
+	}
+
+	skillSpec := installed.Package.Spec
+	if toolName == "" {
+		a.printSkillToolsHelp(skillSpec)
+		return 0
+	}
+
+	toolSpec, ok := skillSpec.FindTool(toolName)
+	if !ok {
+		fmt.Fprintf(a.stderr, "error: tool %q not found in skill %q\n\n", toolName, skillName)
+		a.printSkillToolsHelp(skillSpec)
+		return 1
+	}
+
+	if len(toolRawArgs) == 1 && isHelpFlag(toolRawArgs[0]) {
+		a.printToolHelp(skillName, toolSpec)
+		return 0
+	}
+
+	cliStringArgs, err := parseDynamicToolArgs(toolSpec, toolRawArgs, &workspaceDir, &timeout)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n\n", err)
+		a.printToolHelp(skillName, toolSpec)
+		return 1
+	}
+
+	typedArgs, err := toolSpec.CoerceCLIArgs(cliStringArgs)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if workspaceDir == "" && skillSpec.Permissions.Workspace != spec.WorkspaceNone {
+		wd, werr := a.getwd()
+		if werr != nil {
+			fmt.Fprintf(a.stderr, "error: determine current working directory: %v\n", werr)
+			return 1
+		}
+		workspaceDir = wd
+	}
+
+	// Strictly read only secrets explicitly declared in skill.Permissions.Secrets.
+	secrets := collectAllowedEnvSecrets(skillSpec.Permissions.Secrets, a.getenv)
+
+	backend, err := a.newBackend()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize container runtime: %v\n", err)
+		return 1
+	}
+	defer backend.Close()
+
+	res, err := backend.Invoke(ctx, skillSpec, runtime.InvokeRequest{
+		ToolName:     toolName,
+		Args:         typedArgs,
+		WorkspaceDir: workspaceDir,
+		Secrets:      secrets,
+		Timeout:      timeout,
+	})
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: execute %s/%s: %v\n", skillName, toolName, err)
+		return 1
+	}
+
+	if res.Stdout != "" {
+		_, _ = io.WriteString(a.stdout, res.Stdout)
+	}
+	if res.Stderr != "" {
+		_, _ = io.WriteString(a.stderr, res.Stderr)
+	}
+	return res.ExitCode
+}
+
+func (a *app) printRunUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun run [--workspace <dir>] [--timeout <duration>] <skill> <tool> [--<param> <value> ...]
+
+Options:
+  -w, --workspace <dir>       Host workspace directory to bind-mount at /workspace (default: current dir)
+      --timeout <duration>    Maximum execution duration (e.g. 30s, 2m)
+
+Examples:
+  skrun run media-kit probe_video --input demo.mp4
+  skrun run media-kit to_gif --input demo.mp4 --output out/demo.gif --duration 5
+`)
+}
+
+func (a *app) printSkillToolsHelp(s *spec.SkillSpec) {
+	fmt.Fprintf(a.stdout, "Available tools for skill %q:\n", s.Name)
+	for i := range s.Tools {
+		t := &s.Tools[i]
+		if t.Description != "" {
+			fmt.Fprintf(a.stdout, "  %-18s %s\n", t.Name, t.Description)
+		} else {
+			fmt.Fprintf(a.stdout, "  %s\n", t.Name)
+		}
+	}
+	fmt.Fprintf(a.stdout, "\nRun `skrun run %s <tool> --help` to inspect parameters.\n", s.Name)
+}
+
+func (a *app) printToolHelp(skillName string, t *spec.ToolSpec) {
+	fmt.Fprintf(a.stdout, "Usage:\n  skrun run %s %s [flags]\n", skillName, t.Name)
+	if t.Description != "" {
+		fmt.Fprintf(a.stdout, "\n%s\n", t.Description)
+	}
+	if len(t.Inputs) == 0 {
+		return
+	}
+	fmt.Fprintln(a.stdout, "\nParameters:")
+	names := make([]string, 0, len(t.Inputs))
+	for k := range t.Inputs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		in := t.Inputs[k]
+		meta := string(in.Type)
+		if in.Required {
+			meta += ", required"
+		}
+		if in.Default != nil {
+			meta += fmt.Sprintf(", default=%v", in.Default)
+		}
+		fmt.Fprintf(a.stdout, "  --%-16s (%s) %s\n", k, meta, in.Description)
+	}
+}
+
+func parseRunGlobalFlag(args []string, idx int, workspaceDir *string, timeout *time.Duration) (int, error) {
+	arg := args[idx]
+	switch {
+	case arg == "-w" || arg == "--workspace":
+		if idx+1 >= len(args) {
+			return idx, fmt.Errorf("%s requires a directory path", arg)
+		}
+		*workspaceDir = args[idx+1]
+		return idx + 2, nil
+	case strings.HasPrefix(arg, "--workspace="):
+		*workspaceDir = strings.TrimPrefix(arg, "--workspace=")
+		return idx + 1, nil
+	case arg == "--timeout":
+		if idx+1 >= len(args) {
+			return idx, errors.New("--timeout requires a duration (e.g. 30s)")
+		}
+		d, err := time.ParseDuration(args[idx+1])
+		if err != nil || d <= 0 {
+			return idx, fmt.Errorf("invalid --timeout %q: expected positive duration (e.g. 30s)", args[idx+1])
+		}
+		*timeout = d
+		return idx + 2, nil
+	case strings.HasPrefix(arg, "--timeout="):
+		raw := strings.TrimPrefix(arg, "--timeout=")
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return idx, fmt.Errorf("invalid --timeout %q: expected positive duration (e.g. 30s)", raw)
+		}
+		*timeout = d
+		return idx + 1, nil
+	default:
+		return idx, fmt.Errorf("unknown run option: %s", arg)
+	}
+}
+
+func parseDynamicToolArgs(tool *spec.ToolSpec, raw []string, workspaceDir *string, timeout *time.Duration) (map[string]string, error) {
+	result := make(map[string]string)
+	for i := 0; i < len(raw); i++ {
+		arg := raw[i]
+		if !strings.HasPrefix(arg, "-") {
+			return nil, fmt.Errorf("unexpected positional argument %q (pass parameters as --name value)", arg)
+		}
+
+		// Allow trailing --workspace / --timeout when they do not collide with declared tool inputs.
+		if (arg == "-w" || arg == "--workspace" || strings.HasPrefix(arg, "--workspace=")) && !hasInput(tool, "workspace") {
+			next, err := parseRunGlobalFlag(raw, i, workspaceDir, timeout)
+			if err != nil {
+				return nil, err
+			}
+			i = next - 1
+			continue
+		}
+		if (arg == "--timeout" || strings.HasPrefix(arg, "--timeout=")) && !hasInput(tool, "timeout") {
+			next, err := parseRunGlobalFlag(raw, i, workspaceDir, timeout)
+			if err != nil {
+				return nil, err
+			}
+			i = next - 1
+			continue
+		}
+
+		trimmed := strings.TrimLeft(arg, "-")
+		if trimmed == "" {
+			return nil, fmt.Errorf("invalid flag %q", arg)
+		}
+
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		schema, declared := tool.Inputs[name]
+		if !declared {
+			return nil, fmt.Errorf("unknown parameter --%s for tool %q", name, tool.Name)
+		}
+
+		if hasEq {
+			result[name] = val
+			continue
+		}
+
+		// Bare boolean flags like `--verbose` default to "true" unless followed by an explicit bool literal.
+		if schema.Type == spec.InputBoolean {
+			if i+1 < len(raw) && !strings.HasPrefix(raw[i+1], "-") {
+				nextLower := strings.ToLower(strings.TrimSpace(raw[i+1]))
+				if nextLower == "true" || nextLower == "false" || nextLower == "1" || nextLower == "0" {
+					i++
+					result[name] = raw[i]
+					continue
+				}
+			}
+			result[name] = "true"
+			continue
+		}
+
+		if i+1 >= len(raw) {
+			return nil, fmt.Errorf("parameter --%s requires a value", name)
+		}
+		i++
+		result[name] = raw[i]
+	}
+	return result, nil
+}
+
+func hasInput(t *spec.ToolSpec, name string) bool {
+	_, ok := t.Inputs[name]
+	return ok
+}
+
+func collectAllowedEnvSecrets(allowedKeys []string, getenv func(string) (string, bool)) map[string]string {
+	if len(allowedKeys) == 0 || getenv == nil {
+		return nil
+	}
+	secrets := make(map[string]string, len(allowedKeys))
+	for _, k := range allowedKeys {
+		if val, ok := getenv(k); ok && val != "" {
+			secrets[k] = val
+		}
+	}
+	if len(secrets) == 0 {
+		return nil
+	}
+	return secrets
+}
+
+func isHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "help"
+}
