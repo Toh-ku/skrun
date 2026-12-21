@@ -10,6 +10,7 @@
 | [ADR-0002](./0002-dual-track-workflow-and-mcp-exposure.md) | 双轨暴露策略：统一 MCP 网关 + CLI 与 SKILL.md 工作流保留 | Accepted | 2026-12-19 |
 | [ADR-0003](./0003-zero-copy-data-plane-and-sandbox-security.md) | 零拷贝大文件数据面与默认最小权限沙箱安全模型 | Accepted | 2026-12-19 |
 | [ADR-0004](./0004-oci-registry-and-git-tap-distribution.md) | 复用 OCI 镜像仓库与 GitHub Tap 索引的零成本分发体系 | Accepted | 2026-12-19 |
+| [ADR-0005](./0005-agents-skills-sync-target-and-ownership.md) | SKILL.md 默认同步至跨 Agent 共享目录 `~/.agents/skills` 及所有权隔离 | Accepted | 2026-12-21 |
 
 ## 状态说明
 
