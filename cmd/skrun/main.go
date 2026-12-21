@@ -1,55 +1,35 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/tohku/skrun/internal/registry"
+	"github.com/tohku/skrun/internal/runtime"
 )
 
-const version = "0.1.0-dev"
+// version can be overridden at build time via -ldflags "-X main.version=v0.1.0".
+var version = "0.1.0"
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(0)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	a := &app{
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		newManager: func() (*registry.Manager, error) {
+			return registry.NewManager()
+		},
+		newBackend: func() (cliBackend, error) {
+			return runtime.NewDockerBackend()
+		},
+		getwd:  os.Getwd,
+		getenv: os.LookupEnv,
 	}
 
-	switch os.Args[1] {
-	case "version", "-v", "--version":
-		fmt.Printf("skrun %s\n", version)
-	case "doctor":
-		fmt.Println("skrun doctor: container engine & client environment diagnostics (TODO)")
-	case "install":
-		fmt.Println("skrun install: pull OCI image, verify permissions, sync SKILL.md (TODO)")
-	case "run":
-		fmt.Println("skrun run: invoke a containerized skill tool via CLI (TODO)")
-	case "serve":
-		fmt.Println("skrun serve: start unified MCP gateway (TODO)")
-	case "audit":
-		fmt.Println("skrun audit: inspect local invocation audit logs (TODO)")
-	case "remove":
-		fmt.Println("skrun remove: cleanly uninstall a skill and its synced files (TODO)")
-	case "help", "-h", "--help":
-		printUsage()
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
-		printUsage()
-		os.Exit(1)
-	}
-}
-
-func printUsage() {
-	fmt.Print(`skrun — Containerized Agent Skill Runtime & Unified MCP Gateway
-
-Usage:
-  skrun <command> [arguments]
-
-Commands:
-  doctor     Check local container engine (Docker/Podman/OrbStack) and AI client setup
-  install    Install a skill, review permissions, and sync SKILL.md
-  run        Execute a skill tool directly from the terminal
-  serve      Start the unified MCP gateway (stdio / Streamable HTTP)
-  audit      View local skill invocation audit logs
-  remove     Uninstall a skill and clean up synced workflows
-  version    Print version information
-`)
+	os.Exit(a.run(ctx, os.Args[1:]))
 }
