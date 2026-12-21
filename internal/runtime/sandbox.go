@@ -20,6 +20,7 @@ const (
 	ManagedByValue    = "skrun"
 	LabelSkillName    = "skrun.skill"
 	LabelSkillVersion = "skrun.version"
+	LabelSkillMode    = "skrun.mode"
 
 	DefaultWarmPoolTTL = 5 * time.Minute
 	DefaultPidsLimit   = int64(256)
@@ -53,9 +54,13 @@ func resolveImageReference(imageName, digest string) (string, error) {
 	return img + "@" + digest, nil
 }
 
-// buildSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// enforcing ADR-0001 and ADR-0003 security invariants.
-func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string) (*container.Config, *container.HostConfig, error) {
+type sandboxBase struct {
+	netDisabled bool
+	workingDir  string
+	hostCfg     *container.HostConfig
+}
+
+func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string) (*sandboxBase, error) {
 	var (
 		netDisabled bool
 		netMode     container.NetworkMode
@@ -69,9 +74,9 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 		netMode = "default"
 	case spec.NetworkAllowlist:
 		// Fail-closed: never silently downgrade domain allowlist to full network access.
-		return nil, nil, fmt.Errorf("skill %q requests network mode %q, which requires the outbound domain-filtering proxy (not enabled); refusing to fall back to unrestricted network", skill.Name, spec.NetworkAllowlist)
+		return nil, fmt.Errorf("skill %q requests network mode %q, which requires the outbound domain-filtering proxy (not enabled); refusing to fall back to unrestricted network", skill.Name, spec.NetworkAllowlist)
 	default:
-		return nil, nil, fmt.Errorf("unsupported network mode %q", skill.Permissions.Network)
+		return nil, fmt.Errorf("unsupported network mode %q", skill.Permissions.Network)
 	}
 
 	var (
@@ -83,7 +88,7 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 		// No host directory mounted by default.
 	case spec.WorkspaceReadOnly, spec.WorkspaceReadWrite:
 		if strings.TrimSpace(workspaceHostDir) == "" {
-			return nil, nil, fmt.Errorf("skill %q requires workspace mount (%s), but no workspace directory was provided", skill.Name, skill.Permissions.Workspace)
+			return nil, fmt.Errorf("skill %q requires workspace mount (%s), but no workspace directory was provided", skill.Name, skill.Permissions.Workspace)
 		}
 		mounts = []mount.Mount{
 			{
@@ -95,7 +100,7 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 		}
 		workingDir = ContainerWorkspaceDir
 	default:
-		return nil, nil, fmt.Errorf("unsupported workspace access %q", skill.Permissions.Workspace)
+		return nil, fmt.Errorf("unsupported workspace access %q", skill.Permissions.Workspace)
 	}
 
 	memMB := skill.Permissions.MemoryMB
@@ -111,23 +116,6 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 	nanoCPUs := int64(math.Round(cpus * 1e9))
 
 	pidsLimit := DefaultPidsLimit
-	stopTimeout := DefaultStopTimeout
-
-	cfg := &container.Config{
-		Image:           imageRef,
-		Entrypoint:      strslice.StrSlice{"/bin/sh", "-c"},
-		Cmd:             strslice.StrSlice{keepAliveScript},
-		WorkingDir:      workingDir,
-		NetworkDisabled: netDisabled,
-		Tty:             false,
-		OpenStdin:       false,
-		StopTimeout:     &stopTimeout,
-		Labels: map[string]string{
-			LabelManagedBy:    ManagedByValue,
-			LabelSkillName:    skill.Name,
-			LabelSkillVersion: skill.Version,
-		},
-	}
 
 	hostCfg := &container.HostConfig{
 		NetworkMode:    netMode,
@@ -147,7 +135,80 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 		},
 	}
 
-	return cfg, hostCfg, nil
+	return &sandboxBase{
+		netDisabled: netDisabled,
+		workingDir:  workingDir,
+		hostCfg:     hostCfg,
+	}, nil
+}
+
+// buildSandboxConfigs constructs least-privilege Docker Config and HostConfig
+// for mode: "command" warm-pool containers enforcing ADR-0001 and ADR-0003.
+func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string) (*container.Config, *container.HostConfig, error) {
+	base, err := buildSandboxBase(skill, workspaceHostDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	stopTimeout := DefaultStopTimeout
+	cfg := &container.Config{
+		Image:           imageRef,
+		Entrypoint:      strslice.StrSlice{"/bin/sh", "-c"},
+		Cmd:             strslice.StrSlice{keepAliveScript},
+		WorkingDir:      base.workingDir,
+		NetworkDisabled: base.netDisabled,
+		Tty:             false,
+		OpenStdin:       false,
+		StopTimeout:     &stopTimeout,
+		Labels: map[string]string{
+			LabelManagedBy:    ManagedByValue,
+			LabelSkillName:    skill.Name,
+			LabelSkillVersion: skill.Version,
+			LabelSkillMode:    spec.ModeCommand,
+		},
+	}
+
+	return cfg, base.hostCfg, nil
+}
+
+// buildMCPStdioSandboxConfigs constructs least-privilege Docker Config and HostConfig
+// for mode: "mcp-stdio" attached containers enforcing ADR-0003 and ADR-0008.
+func buildMCPStdioSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, env []string) (*container.Config, *container.HostConfig, error) {
+	base, err := buildSandboxBase(skill, workspaceHostDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	stopTimeout := DefaultStopTimeout
+	cfg := &container.Config{
+		Image:           imageRef,
+		Env:             env,
+		WorkingDir:      base.workingDir,
+		NetworkDisabled: base.netDisabled,
+		Tty:             false,
+		OpenStdin:       true,
+		StdinOnce:       false,
+		AttachStdin:     true,
+		AttachStdout:    true,
+		AttachStderr:    true,
+		StopTimeout:     &stopTimeout,
+		Labels: map[string]string{
+			LabelManagedBy:    ManagedByValue,
+			LabelSkillName:    skill.Name,
+			LabelSkillVersion: skill.Version,
+			LabelSkillMode:    spec.ModeMCPStdio,
+		},
+	}
+
+	// Optional top-level command overrides image ENTRYPOINT/CMD cleanly without shell wrapping.
+	if len(skill.Command) > 0 {
+		cfg.Entrypoint = strslice.StrSlice{skill.Command[0]}
+		if len(skill.Command) > 1 {
+			cfg.Cmd = strslice.StrSlice(skill.Command[1:])
+		}
+	}
+
+	return cfg, base.hostCfg, nil
 }
 
 // filterAllowedSecrets builds a sorted KEY=VALUE slice containing strictly the secrets
