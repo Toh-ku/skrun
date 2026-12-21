@@ -47,26 +47,27 @@
 
 ---
 
-## 快速开始（规划体验）
+## 快速开始
 
 ```bash
-# 1. 从源码构建
+# 1. 从源码构建（Windows 下输出 bin/skrun.exe）
 go build -o bin/skrun ./cmd/skrun
 
-# 2. 检查本机容器引擎与 AI 客户端环境
-skrun doctor
+# 2. 检查本机容器引擎与 ~/.agents/skills 同步目录状态
+./bin/skrun doctor
 
-# 3. 一次性接入 AI 客户端（注册唯一 MCP 网关）
-skrun client connect claude-code
+# 3. 安装示例 Skill（展示权限清单并确认，自动同步 SKILL.md 至 ~/.agents/skills）
+./bin/skrun install ./examples/media-kit
 
-# 4. 安装示例 Skill（展示权限清单并确认，同步 SKILL.md）
-skrun install media-kit
+# 4. 查看已安装的 Skill
+./bin/skrun list
 
-# 5. 在 AI 中自然语言调用，或直接通过 CLI 运行
-skrun run media-kit probe_video --input demo.mp4
+# 5. 在隔离容器中直接运行 Skill 工具（--workspace 默认当前目录）
+./bin/skrun run media-kit probe_video --input demo.mp4
+./bin/skrun run media-kit to_gif --input demo.mp4 --output out/demo.gif --duration 10
 
-# 6. 查看本地调用审计日志
-skrun audit
+# 6. 干净卸载 Skill 并清理受管 SKILL.md
+./bin/skrun remove media-kit
 ```
 
 ---
@@ -94,7 +95,7 @@ skrun/
 ## Roadmap
 
 - [x] 项目初始化、核心包接口设计、路径安全校验与 ADR 决策文档体系
-- [ ] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + CLI (`install` / `run` / `doctor`)
+- [x] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + `~/.agents/skills` 同步 + CLI (`doctor` / `install` / `list` / `run` / `remove`)
 - [ ] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`）+ 多客户端 `SKILL.md` 自动同步 + SQLite 审计日志
 - [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板
 - [ ] **v0.4.0**：`RemoteBackend`（远端 Docker 支持）
