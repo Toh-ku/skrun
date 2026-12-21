@@ -21,6 +21,7 @@ import (
 	"github.com/tohku/skrun/internal/gateway"
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
+	"github.com/tohku/skrun/internal/runtime/egress"
 	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
 )
@@ -1418,6 +1419,28 @@ Options:
       --status <state>  Filter records by status (ok, error, blocked)
       --json            Output audit records as formatted JSON
 `)
+}
+
+func (a *app) egressBlockAuditHandler(caller string) func(egress.BlockEvent) {
+	return func(ev egress.BlockEvent) {
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		a.recordAudit(context.Background(), audit.Record{
+			Timestamp: ts.UTC(),
+			Caller:    caller,
+			SkillName: ev.SkillName,
+			ToolName:  "egress_proxy",
+			ArgsJSON: audit.SanitizeArgs(map[string]any{
+				"host": ev.TargetHost,
+				"port": ev.TargetPort,
+			}, nil),
+			Status:   audit.StatusBlocked,
+			ExitCode: 403,
+			ErrorMsg: ev.Reason,
+		})
+	}
 }
 
 func (a *app) recordAudit(ctx context.Context, rec audit.Record) {
