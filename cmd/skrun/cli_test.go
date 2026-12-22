@@ -64,6 +64,7 @@ func newTestApp(t *testing.T, stdin string, backend cliBackend, env map[string]s
 	t.Helper()
 	skrunHome := filepath.Join(t.TempDir(), ".skrun")
 	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	clientHome := t.TempDir()
 	workDir := t.TempDir()
 
 	var stdout, stderr bytes.Buffer
@@ -88,6 +89,12 @@ func newTestApp(t *testing.T, stdin string, backend cliBackend, env map[string]s
 				v, ok := env[k]
 				return v, ok
 			}))
+		},
+		newConnectors: func() ([]registry.ClientConnector, error) {
+			return registry.DefaultClientConnectors(clientHome)
+		},
+		executablePath: func() (string, error) {
+			return "/usr/local/bin/skrun", nil
 		},
 		getwd: func() (string, error) {
 			return workDir, nil
@@ -739,5 +746,89 @@ func TestCLI_EgressBlockEventAuditing(t *testing.T) {
 	}
 	if recs[0].ToolName != "egress_proxy" || recs[0].ExitCode != 403 || !strings.Contains(recs[0].ArgsJSON, "evil.example.com") {
 		t.Errorf("unexpected egress audit record: %+v", recs[0])
+	}
+}
+
+func TestCLI_ClientConnectListAndDisconnectWorkflow(t *testing.T) {
+	a, stdout, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
+
+	// Install media-kit so --sync-skills has an installed skill to mirror.
+	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
+	if code := a.run(context.Background(), []string{"install", "-y", mediaKitDir}); code != 0 {
+		t.Fatalf("install media-kit failed: %s", stderr.String())
+	}
+
+	// 1. Dry-run preview does not mutate client config.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"client", "connect", "cursor", "--dry-run", "--sync-skills"}); code != 0 {
+		t.Fatalf("client connect dry-run failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[dry-run]") || !strings.Contains(stdout.String(), "/usr/local/bin/skrun") {
+		t.Errorf("unexpected dry-run output:\n%s", stdout.String())
+	}
+
+	// 2. Connect cursor with --sync-skills and codex over HTTP (verifying token is redacted in output).
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"client", "connect", "cursor", "--sync-skills"}); code != 0 {
+		t.Fatalf("client connect cursor failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Connected Cursor MCP config") || !strings.Contains(stdout.String(), "1 skill(s) synced") {
+		t.Errorf("unexpected connect cursor output:\n%s", stdout.String())
+	}
+
+	const httpTok = "super-secret-client-token"
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"client", "connect", "codex", "--transport", "http", "--token", httpTok}); code != 0 {
+		t.Fatalf("client connect codex failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), httpTok) || strings.Contains(stderr.String(), httpTok) {
+		t.Fatal("client connect leaked Bearer token to terminal output")
+	}
+
+	// 3. `skrun client list --json` reports cursor & codex connected cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"client", "list", "--json"}); code != 0 {
+		t.Fatalf("client list --json failed: %s", stderr.String())
+	}
+	var entries []clientListEntry
+	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil || len(entries) != 4 {
+		t.Fatalf("expected 4 client entries, err=%v entries=%+v", err, entries)
+	}
+	byID := make(map[registry.ClientID]clientListEntry, len(entries))
+	for _, e := range entries {
+		byID[e.ID] = e
+	}
+	if !byID[registry.ClientCursor].Connected || !byID[registry.ClientCursor].SkillsSyncEnabled {
+		t.Errorf("expected cursor connected + sync enabled: %+v", byID[registry.ClientCursor])
+	}
+	if !byID[registry.ClientCodex].Connected || byID[registry.ClientCodex].Transport != "http" {
+		t.Errorf("expected codex connected over http: %+v", byID[registry.ClientCodex])
+	}
+
+	// 4. Disconnect cursor removes MCP entry and cleans up cursor synced SKILL.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"client", "disconnect", "cursor"}); code != 0 {
+		t.Fatalf("client disconnect cursor failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Disabled cursor SKILL.md sync") {
+		t.Errorf("expected cursor sync cleanup notice:\n%s", stdout.String())
+	}
+
+	// Verify cursor is now disconnected.
+	stdout.Reset()
+	if code := a.run(context.Background(), []string{"client", "list", "--json"}); code != 0 {
+		t.Fatalf("client list after disconnect failed: %s", stderr.String())
+	}
+	var after []clientListEntry
+	_ = json.Unmarshal(stdout.Bytes(), &after)
+	for _, e := range after {
+		if e.ID == registry.ClientCursor && (e.Connected || e.SkillsSyncEnabled) {
+			t.Errorf("expected cursor fully disconnected, got %+v", e)
+		}
 	}
 }

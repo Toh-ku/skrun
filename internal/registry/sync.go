@@ -235,7 +235,11 @@ func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		return err
+		// On Windows, os.Rename may fail when destination already exists.
+		_ = os.Remove(dest)
+		if rerr := os.Rename(tmpName, dest); rerr != nil {
+			return rerr
+		}
 	}
 	cleanup = false
 	return nil
