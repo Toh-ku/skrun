@@ -49,11 +49,15 @@ func main() {
 		newSecretStore: func() (cliSecretStore, error) {
 			return secret.NewFileVault()
 		},
+		newConnectors: func() ([]registry.ClientConnector, error) {
+			return registry.DefaultClientConnectors("")
+		},
 		newGateway: func(cfg gateway.Config) (gateway.Server, error) {
 			return gateway.NewUnifiedServer(cfg)
 		},
-		getwd:  os.Getwd,
-		getenv: os.LookupEnv,
+		executablePath: os.Executable,
+		getwd:          os.Getwd,
+		getenv:         os.LookupEnv,
 	}
 
 	os.Exit(a.run(ctx, os.Args[1:]))

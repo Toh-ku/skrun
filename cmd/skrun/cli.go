@@ -56,7 +56,9 @@ type app struct {
 	newServeBackend func(idleTTL time.Duration) (cliBackend, error)
 	newAuditLogger  func() (cliAuditLogger, error)
 	newSecretStore  func() (cliSecretStore, error)
+	newConnectors   func() ([]registry.ClientConnector, error)
 	newGateway      func(cfg gateway.Config) (gateway.Server, error)
+	executablePath  func() (string, error)
 	getwd           func() (string, error)
 	getenv          func(string) (string, bool)
 }
@@ -86,6 +88,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.cmdRemove(ctx, args[1:])
 	case "serve":
 		return a.cmdServe(ctx, args[1:])
+	case "client", "clients":
+		return a.cmdClient(ctx, args[1:])
 	case "secret", "secrets":
 		return a.cmdSecret(ctx, args[1:])
 	case "audit":
@@ -110,6 +114,7 @@ Commands:
   run        Execute a skill tool inside a sandboxed container
   remove     Uninstall a skill and clean up its synced SKILL.md
   serve      Start the unified MCP gateway (stdio or Streamable HTTP)
+  client     Connect or disconnect AI clients (Claude, Cursor, Codex, Gemini)
   secret     Manage encrypted secrets and per-skill secret grants
   audit      View local skill invocation audit logs
   version    Print version information
@@ -198,6 +203,34 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) int {
 			} else {
 				fmt.Fprintf(a.stdout, "  [OK]   Secret vault: %s (%d global, %d skill-scoped, %d grant(s), key=%s)\n",
 					st.VaultPath, st.GlobalSecrets, st.SkillOverrides, st.GrantBindings, st.KeyMode)
+			}
+		}
+	}
+
+	if a.newConnectors != nil {
+		connectors, cerr := a.newConnectors()
+		if cerr != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] AI client connectors: %v\n", cerr)
+			hasFailure = true
+		} else {
+			var connected []string
+			for _, c := range connectors {
+				st, serr := c.Status()
+				if serr != nil || !st.Connected {
+					continue
+				}
+				label := fmt.Sprintf("%s(%s)", st.ID, st.Transport)
+				if st.Transport == "stdio" && filepath.IsAbs(st.Detail) {
+					if _, statErr := os.Stat(st.Detail); statErr != nil {
+						label += " [WARN: missing binary]"
+					}
+				}
+				connected = append(connected, label)
+			}
+			if len(connected) == 0 {
+				fmt.Fprintln(a.stdout, "  [INFO] Connected MCP clients: (none; run `skrun client connect <claude|cursor|codex|gemini>`)")
+			} else {
+				fmt.Fprintf(a.stdout, "  [OK]   Connected MCP clients: %s\n", strings.Join(connected, ", "))
 			}
 		}
 	}
@@ -922,6 +955,356 @@ Examples:
   skrun serve
   skrun serve --workspace /path/to/project
   skrun serve --transport http --addr 127.0.0.1:8765 --token my-local-token
+`)
+}
+
+func (a *app) cmdClient(ctx context.Context, args []string) int {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		a.printClientUsage()
+		return 0
+	}
+	if a.newConnectors == nil {
+		fmt.Fprintln(a.stderr, "error: client connectors are not configured")
+		return 1
+	}
+
+	connectors, err := a.newConnectors()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize client connectors: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "list", "ls", "status":
+		return a.cmdClientList(ctx, connectors, args[1:])
+	case "connect":
+		return a.cmdClientConnect(ctx, connectors, args[1:])
+	case "disconnect":
+		return a.cmdClientDisconnect(ctx, connectors, args[1:])
+	default:
+		fmt.Fprintf(a.stderr, "error: unknown client subcommand %q\n\n", args[0])
+		a.printClientUsage()
+		return 1
+	}
+}
+
+type clientListEntry struct {
+	registry.ConnectorStatus
+	SkillsSyncEnabled bool `json:"skills_sync_enabled"`
+}
+
+func (a *app) cmdClientList(ctx context.Context, connectors []registry.ClientConnector, args []string) int {
+	var jsonOut bool
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun client list [--json]")
+			return 0
+		case arg == "--json":
+			jsonOut = true
+		default:
+			fmt.Fprintf(a.stderr, "error: unknown flag for client list: %s\n", arg)
+			return 1
+		}
+	}
+
+	var mgr *registry.Manager
+	if a.newManager != nil {
+		if m, err := a.newManager(); err == nil {
+			mgr = m
+		}
+	}
+
+	entries := make([]clientListEntry, 0, len(connectors))
+	for _, c := range connectors {
+		st, err := c.Status()
+		if err != nil {
+			fmt.Fprintf(a.stderr, "error: inspect client %q: %v\n", c.ID(), err)
+			return 1
+		}
+		syncEnabled := mgr != nil && mgr.IsClientSyncEnabled(c.ID())
+		entries = append(entries, clientListEntry{
+			ConnectorStatus:   st,
+			SkillsSyncEnabled: syncEnabled,
+		})
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			fmt.Fprintf(a.stderr, "error: encode client list json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "CLIENT\tDETECTED\tCONNECTED\tTRANSPORT\tSKILLS_SYNC\tCONFIG_PATH")
+	for _, e := range entries {
+		detected := "no"
+		if e.Detected {
+			detected = "yes"
+		}
+		connected := "no"
+		if e.Connected {
+			connected = "yes"
+		}
+		transport := "-"
+		if e.Transport != "" {
+			transport = e.Transport
+		}
+		syncCol := "shared"
+		if e.SkillsSyncEnabled {
+			syncCol = "enabled"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			e.ID, detected, connected, transport, syncCol, e.ConfigPath)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) cmdClientConnect(ctx context.Context, connectors []registry.ClientConnector, args []string) int {
+	var (
+		clientName string
+		transport  = "stdio"
+		httpURL    string
+		workspace  string
+		authToken  string
+		syncSkills bool
+		force      bool
+		dryRun     bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprint(a.stdout, `Usage:
+  skrun client connect <claude|cursor|codex|gemini> [options]
+
+Options:
+  -t, --transport <stdio|http>  MCP transport protocol (default: stdio)
+      --url <url>               Streamable HTTP endpoint URL (default: http://127.0.0.1:8765/mcp)
+  -w, --workspace <dir>         Optional explicit --workspace bound in stdio serve args
+      --token <secret>          Optional Bearer token header for http mode
+      --sync-skills             Also sync SKILL.md into the client's dedicated skills directory
+  -f, --force                   Overwrite unmanaged SKILL.md when --sync-skills is set
+      --dry-run                 Preview config changes without writing to disk
+`)
+			return 0
+		case arg == "-t" || arg == "--transport":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a value (stdio or http)\n", arg)
+				return 1
+			}
+			i++
+			transport = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--transport="):
+			transport = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--transport=")))
+		case arg == "--url":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --url requires an HTTP endpoint URL")
+				return 1
+			}
+			i++
+			httpURL = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--url="):
+			httpURL = strings.TrimSpace(strings.TrimPrefix(arg, "--url="))
+		case arg == "-w" || arg == "--workspace":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a directory path\n", arg)
+				return 1
+			}
+			i++
+			workspace = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--workspace="):
+			workspace = strings.TrimSpace(strings.TrimPrefix(arg, "--workspace="))
+		case arg == "--token":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "error: --token requires a value")
+				return 1
+			}
+			i++
+			authToken = args[i]
+		case strings.HasPrefix(arg, "--token="):
+			authToken = strings.TrimPrefix(arg, "--token=")
+		case arg == "--sync-skills":
+			syncSkills = true
+		case arg == "-f" || arg == "--force":
+			force = true
+		case arg == "--dry-run":
+			dryRun = true
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for client connect: %s\n", arg)
+			return 1
+		default:
+			if clientName != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			clientName = arg
+		}
+	}
+
+	if clientName == "" {
+		fmt.Fprintln(a.stderr, "error: client name is required (supported: claude, cursor, codex, gemini)")
+		return 1
+	}
+
+	connector, err := registry.FindClientConnector(connectors, clientName)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if workspace != "" {
+		validatedWS, werr := runtime.ValidateWorkspaceDir(workspace)
+		if werr != nil {
+			fmt.Fprintf(a.stderr, "error: invalid --workspace: %v\n", werr)
+			return 1
+		}
+		workspace = validatedWS
+	}
+
+	cmdPath := "skrun"
+	if a.executablePath != nil {
+		if exe, eerr := a.executablePath(); eerr == nil && strings.TrimSpace(exe) != "" {
+			cmdPath = exe
+		}
+	}
+
+	res, err := connector.Connect(registry.ClientConnectOptions{
+		Transport: transport,
+		Command:   cmdPath,
+		Workspace: workspace,
+		URL:       httpURL,
+		AuthToken: authToken,
+		DryRun:    dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: connect %s: %v\n", connector.ID(), err)
+		return 1
+	}
+
+	if dryRun {
+		fmt.Fprintf(a.stdout, "[dry-run] Would update %s (%s):\n%s\n", connector.DisplayName(), res.ConfigPath, res.Preview)
+		if syncSkills {
+			fmt.Fprintf(a.stdout, "[dry-run] Would enable SKILL.md sync -> %s\n", connector.SkillsDir())
+		}
+		return 0
+	}
+
+	fmt.Fprintf(a.stdout, "Connected %s MCP config -> %s\n", connector.DisplayName(), res.ConfigPath)
+	if res.BackupPath != "" {
+		fmt.Fprintf(a.stdout, "Backed up previous config -> %s\n", res.BackupPath)
+	}
+
+	if syncSkills {
+		mgr, merr := a.newManager()
+		if merr != nil {
+			fmt.Fprintf(a.stderr, "error: initialize skill manager for --sync-skills: %v\n", merr)
+			return 1
+		}
+		synced, serr := mgr.EnableClientSync(ctx, connector.ID(), connector.DisplayName(), connector.SkillsDir(), force)
+		if serr != nil {
+			fmt.Fprintf(a.stderr, "error: enable skill sync for %s: %v\n", connector.ID(), serr)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "Enabled %s SKILL.md sync (%d skill(s) synced to %s)\n",
+			connector.ID(), len(synced), connector.SkillsDir())
+	}
+	return 0
+}
+
+func (a *app) cmdClientDisconnect(ctx context.Context, connectors []registry.ClientConnector, args []string) int {
+	var (
+		clientName string
+		dryRun     bool
+	)
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun client disconnect <claude|cursor|codex|gemini> [--dry-run]")
+			return 0
+		case arg == "--dry-run":
+			dryRun = true
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for client disconnect: %s\n", arg)
+			return 1
+		default:
+			if clientName != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			clientName = arg
+		}
+	}
+
+	if clientName == "" {
+		fmt.Fprintln(a.stderr, "error: client name is required (supported: claude, cursor, codex, gemini)")
+		return 1
+	}
+
+	connector, err := registry.FindClientConnector(connectors, clientName)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return 1
+	}
+
+	res, err := connector.Disconnect(dryRun)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: disconnect %s: %v\n", connector.ID(), err)
+		return 1
+	}
+
+	if dryRun {
+		if !res.Changed {
+			fmt.Fprintf(a.stdout, "[dry-run] %s is not connected (%s).\n", connector.DisplayName(), res.ConfigPath)
+			return 0
+		}
+		fmt.Fprintf(a.stdout, "[dry-run] Would %s\n", res.Preview)
+		return 0
+	}
+
+	if res.Changed {
+		fmt.Fprintf(a.stdout, "Disconnected %s MCP config (%s)\n", connector.DisplayName(), res.ConfigPath)
+		if res.BackupPath != "" {
+			fmt.Fprintf(a.stdout, "Backed up previous config -> %s\n", res.BackupPath)
+		}
+	} else {
+		fmt.Fprintf(a.stdout, "%s MCP config was not connected (%s).\n", connector.DisplayName(), res.ConfigPath)
+	}
+
+	if a.newManager != nil {
+		mgr, merr := a.newManager()
+		if merr == nil && mgr.IsClientSyncEnabled(connector.ID()) {
+			if derr := mgr.DisableClientSync(ctx, connector.ID()); derr != nil {
+				fmt.Fprintf(a.stderr, "error: clean up %s synced SKILL.md files: %v\n", connector.ID(), derr)
+				return 1
+			}
+			fmt.Fprintf(a.stdout, "Disabled %s SKILL.md sync and cleaned up managed workflows.\n", connector.ID())
+		}
+	}
+	return 0
+}
+
+func (a *app) printClientUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun client <subcommand> [arguments]
+
+Subcommands:
+  list [--json]                                         Show detected AI clients and skrun connection status
+  connect <claude|cursor|codex|gemini> [options]        Register skrun as an MCP server (lossless + .skrun.bak)
+  disconnect <claude|cursor|codex|gemini> [--dry-run]   Remove skrun from the client's MCP config and clean sync
+
+Examples:
+  skrun client list
+  skrun client connect claude --dry-run
+  skrun client connect cursor --sync-skills
+  skrun client connect codex --transport http --url http://127.0.0.1:8765/mcp
+  skrun client disconnect cursor
 `)
 }
 
