@@ -55,6 +55,17 @@ type EngineInfo struct {
 	Architecture  string
 }
 
+// ManagedContainer summarizes a container carrying the `managed-by=skrun` label for observability.
+type ManagedContainer struct {
+	ID        string
+	SkillName string
+	Mode      string
+	Image     string
+	State     string
+	Status    string
+	Created   time.Time
+}
+
 // RuntimeBackend abstracts the underlying isolated execution engine
 // (e.g., Docker/Podman local daemon, Remote daemon, or embedded Wasm/wazero).
 type RuntimeBackend interface {
