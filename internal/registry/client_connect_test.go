@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -226,5 +227,55 @@ args = ["other.js"]
 	}
 	if _, err := codex.Connect(ClientConnectOptions{}); !errors.Is(err, ErrCorruptedClientConfig) {
 		t.Fatalf("expected ErrCorruptedClientConfig on broken TOML, got: %v", err)
+	}
+}
+
+func TestManager_PersistentClientSyncEnableAndDisable(t *testing.T) {
+	ctx := context.Background()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	claudeSkillsDir := filepath.Join(t.TempDir(), ".claude", "skills")
+
+	mgr, err := NewManager(WithHomeDir(skrunHome), WithAgentsSkillsDir(agentsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
+	if _, err := mgr.InstallFromPath(ctx, mediaKitDir, InstallOptions{}); err != nil {
+		t.Fatalf("InstallFromPath: %v", err)
+	}
+
+	// Enable explicit Claude SKILL.md sync -> immediately syncs existing installed skills and persists config.json.
+	synced, err := mgr.EnableClientSync(ctx, ClientClaude, "Claude Code", claudeSkillsDir, false)
+	if err != nil {
+		t.Fatalf("EnableClientSync: %v", err)
+	}
+	if len(synced) != 1 || synced[0].Client != ClientClaude {
+		t.Fatalf("unexpected synced targets: %+v", synced)
+	}
+	claudeWF := filepath.Join(claudeSkillsDir, "media-kit", WorkflowFilename)
+	if _, err := os.Stat(claudeWF); err != nil {
+		t.Fatalf("expected SKILL.md synced to %q: %v", claudeWF, err)
+	}
+
+	// Reloading a fresh Manager picks up persisted sync_clients from config.json automatically.
+	mgr2, err := NewManager(WithHomeDir(skrunHome), WithAgentsSkillsDir(agentsDir))
+	if err != nil {
+		t.Fatalf("reload Manager: %v", err)
+	}
+	if !mgr2.IsClientSyncEnabled(ClientClaude) {
+		t.Error("expected reloaded Manager to have claude sync enabled from config.json")
+	}
+
+	// DisableClientSync cleans up skrun-managed files and removes claude from config.json.
+	if err := mgr2.DisableClientSync(ctx, ClientClaude); err != nil {
+		t.Fatalf("DisableClientSync: %v", err)
+	}
+	if mgr2.IsClientSyncEnabled(ClientClaude) {
+		t.Error("expected claude sync disabled after DisableClientSync")
+	}
+	if _, err := os.Stat(claudeWF); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected managed claude SKILL.md cleaned up, err=%v", err)
 	}
 }

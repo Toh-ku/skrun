@@ -119,6 +119,26 @@ func NewManager(opts ...ManagerOption) (*Manager, error) {
 			return nil, err
 		}
 		m.syncers = []ClientSyncer{agentsSyncer}
+
+		cfg, cfgErr := loadHomeConfig(m.homeDir)
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+		seen := map[ClientID]struct{}{ClientAgents: {}}
+		for _, sc := range cfg.SyncClients {
+			if sc.ID == "" || strings.TrimSpace(sc.SkillsDir) == "" {
+				continue
+			}
+			if _, dup := seen[sc.ID]; dup {
+				continue
+			}
+			syncer, serr := NewDirClientSyncer(sc.ID, sc.DisplayName, sc.SkillsDir)
+			if serr != nil {
+				return nil, serr
+			}
+			m.syncers = append(m.syncers, syncer)
+			seen[sc.ID] = struct{}{}
+		}
 	}
 
 	return m, nil
@@ -141,6 +161,159 @@ func (m *Manager) CheckClients() []ClientStatus {
 		statuses = append(statuses, s.Detect())
 	}
 	return statuses
+}
+
+// IsClientSyncEnabled reports whether the given client ID is currently configured as a SKILL.md sync target.
+func (m *Manager) IsClientSyncEnabled(id ClientID) bool {
+	for _, s := range m.syncers {
+		if s.ID() == id {
+			return true
+		}
+	}
+	return false
+}
+
+// EnableClientSync persists an explicit client SKILL.md sync target in $SKRUN_HOME/config.json
+// and immediately synchronizes all currently installed skills into it (ADR-0012).
+func (m *Manager) EnableClientSync(ctx context.Context, id ClientID, displayName, skillsDir string, force bool) ([]SyncedTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if id == ClientAgents {
+		return nil, errors.New("default cross-agent sync target (~/.agents/skills) is already enabled")
+	}
+
+	syncer, err := NewDirClientSyncer(id, displayName, skillsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	installed, err := m.ListInstalled(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list installed skills for sync: %w", err)
+	}
+
+	// Sync installed skills first so an unmanaged SKILL.md collision fails before mutating config.json.
+	var synced []SyncedTarget
+	var syncedNames []string
+	for _, item := range installed {
+		name := item.Package.Spec.Name
+		syncedPath, serr := syncer.SyncSkill(name, item.Package.Workflow, force)
+		if serr != nil {
+			for _, prev := range syncedNames {
+				_ = syncer.UnsyncSkill(prev)
+			}
+			return nil, fmt.Errorf("sync skill %q to %s: %w", name, id, serr)
+		}
+		synced = append(synced, SyncedTarget{Client: id, Path: syncedPath})
+		syncedNames = append(syncedNames, name)
+	}
+
+	cfg, err := loadHomeConfig(m.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	updated := false
+	for i := range cfg.SyncClients {
+		if cfg.SyncClients[i].ID == id {
+			cfg.SyncClients[i].DisplayName = displayName
+			cfg.SyncClients[i].SkillsDir = syncer.SkillsDir()
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		cfg.SyncClients = append(cfg.SyncClients, SyncClientConfig{
+			ID:          id,
+			DisplayName: displayName,
+			SkillsDir:   syncer.SkillsDir(),
+		})
+	}
+	if err := saveHomeConfig(m.homeDir, cfg); err != nil {
+		return nil, err
+	}
+
+	replaced := false
+	for i := range m.syncers {
+		if m.syncers[i].ID() == id {
+			m.syncers[i] = syncer
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.syncers = append(m.syncers, syncer)
+	}
+	return synced, nil
+}
+
+// DisableClientSync removes skrun-managed SKILL.md files from the client's sync directory
+// and removes the client from $SKRUN_HOME/config.json.
+func (m *Manager) DisableClientSync(ctx context.Context, id ClientID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if id == ClientAgents {
+		return errors.New("default cross-agent sync target (~/.agents/skills) cannot be disabled")
+	}
+
+	var targetSyncer ClientSyncer
+	for _, s := range m.syncers {
+		if s.ID() == id {
+			targetSyncer = s
+			break
+		}
+	}
+
+	cfg, err := loadHomeConfig(m.homeDir)
+	if err != nil {
+		return err
+	}
+	if targetSyncer == nil {
+		for _, sc := range cfg.SyncClients {
+			if sc.ID == id && strings.TrimSpace(sc.SkillsDir) != "" {
+				s, serr := NewDirClientSyncer(sc.ID, sc.DisplayName, sc.SkillsDir)
+				if serr == nil {
+					targetSyncer = s
+				}
+				break
+			}
+		}
+	}
+
+	if targetSyncer != nil {
+		installed, lerr := m.ListInstalled(ctx)
+		if lerr != nil {
+			return fmt.Errorf("list installed skills for unsync: %w", lerr)
+		}
+		for _, item := range installed {
+			if uerr := targetSyncer.UnsyncSkill(item.Package.Spec.Name); uerr != nil && !errors.Is(uerr, ErrUnmanagedSkillExists) {
+				return fmt.Errorf("unsync skill %q from %s: %w", item.Package.Spec.Name, id, uerr)
+			}
+		}
+	}
+
+	filteredCfg := make([]SyncClientConfig, 0, len(cfg.SyncClients))
+	for _, sc := range cfg.SyncClients {
+		if sc.ID != id {
+			filteredCfg = append(filteredCfg, sc)
+		}
+	}
+	if len(filteredCfg) != len(cfg.SyncClients) {
+		cfg.SyncClients = filteredCfg
+		if err := saveHomeConfig(m.homeDir, cfg); err != nil {
+			return err
+		}
+	}
+
+	filteredSyncers := make([]ClientSyncer, 0, len(m.syncers))
+	for _, s := range m.syncers {
+		if s.ID() != id {
+			filteredSyncers = append(filteredSyncers, s)
+		}
+	}
+	m.syncers = filteredSyncers
+	return nil
 }
 
 // InstallFromPath loads a skill package from a local directory and installs it.
