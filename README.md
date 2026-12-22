@@ -21,7 +21,7 @@
 - **容器温池（Warm Pool）**：容器按需冷启并在空闲 TTL（默认 5 分钟）内保活复用，连续多步调用毫秒级响应，空闲自动销毁。
 - **大文件零拷贝**：控制面仅传相对路径引用，数据面本地通过受控 `Bind Mount` 直接读写 `/workspace`，严禁 Base64 传大文件，Go 侧强制拦截 `../` 路径穿越与软链逃逸。
 - **默认最小权限沙箱**：默认 `network: none` 断网运行、只读/受限目录挂载、`CapDrop: ALL`、内存/CPU 限额、按 Skill 隔离的密钥托管（Secret Broker）以及纯 Go SQLite 全链路调用审计。
-- **可插拔运行时架构**：通过 `RuntimeBackend` 接口解耦底层引擎，MVP 默认对接本地容器引擎，后续平滑扩展远端 Docker 。
+- **可插拔运行时架构**：通过 `RuntimeBackend` 接口解耦底层容器引擎，默认通过官方 Docker Go SDK 对接本地 Docker / Podman / OrbStack / Colima，并按需扩展更多后端形态。
 
 ---
 
@@ -74,13 +74,26 @@ go build -o bin/skrun ./cmd/skrun
 ./bin/skrun audit --limit 20
 ./bin/skrun audit --skill media-kit --status blocked --json
 
-# 8. 干净卸载 Skill 并清理受管 SKILL.md
+# 8. 管理加密密钥与按 Skill 最小权限授权（AES-256-GCM，绝不打印明文）
+./bin/skrun secret set GITHUB_TOKEN
+./bin/skrun secret grant GITHUB_TOKEN --skill github-mcp
+./bin/skrun secret list
+
+# 9. 一键无损接入主流 AI 客户端（支持 --dry-run 预览与 .skrun.bak 自动备份）
+./bin/skrun client list
+./bin/skrun client connect claude --dry-run
+./bin/skrun client connect cursor --sync-skills
+
+# 10. 启动内嵌 Bubble Tea 交互式管理面板（Skills / Audit / Secrets / Runtime）
+./bin/skrun ui
+
+# 11. 干净卸载 Skill 并清理受管 SKILL.md
 ./bin/skrun remove media-kit
 ```
 
 ### 接入 AI 客户端（统一 MCP 网关）
 
-只需在 Claude Code / Cursor / Codex / Gemini CLI 中注册**唯一一个** `skrun` MCP 端点；之后任意 `skrun install` / `skrun remove` 的 Skill（含 `mode: command` 与 `mode: mcp-stdio`）均动态生效，无需重启或重复改配置：
+既可通过 `skrun client connect <claude|cursor|codex|gemini>` 一键无损注入，也可以手动在 AI 客户端中注册**唯一一个** `skrun` MCP 端点；之后任意 `skrun install` / `skrun remove` 的 Skill（含 `mode: command` 与 `mode: mcp-stdio`）均动态生效，无需重启或重复改配置：
 
 **方式 A：Stdio（推荐，本地客户端自动拉起）**
 
@@ -122,15 +135,16 @@ skrun serve --transport http --addr 127.0.0.1:8765 --token your-local-token
 
 ```text
 skrun/
-├── cmd/skrun/             # CLI 入口（后续集成 cobra + bubbletea TUI）
+├── cmd/skrun/             # CLI 入口与命令装配（含 skrun ui）
 ├── internal/
 │   ├── spec/              # skill.yaml 契约模型、默认值与合法性校验
-│   ├── runtime/           # RuntimeBackend 接口、容器温池、沙箱策略与路径穿越防线
+│   ├── runtime/           # RuntimeBackend 接口、容器温池、出站白名单代理、沙箱策略与路径穿越防线
 │   ├── gateway/           # 统一 MCP 网关（Tools / Resources / Prompts 聚合）
-│   ├── registry/          # Git Tap 索引拉取与多客户端 SKILL.md 同步
-│   ├── secret/            # Secret Broker（本地加密密钥库与按 Skill 隔离注入）
-│   └── audit/             # 全链路调用审计日志（纯 Go SQLite）
-├── examples/              # 官方示例 Skill（如 media-kit）
+│   ├── registry/          # 本地 Skill 管理、多客户端 MCP 无损接入与 SKILL.md 同步
+│   ├── secret/            # Secret Broker（本地 AES-256-GCM 密文库与按 Skill 授权注入）
+│   ├── audit/             # 全链路调用审计日志（纯 Go SQLite）
+│   └── tui/               # Bubble Tea 内嵌交互式管理面板
+├── examples/              # 官方示例 Skill（media-kit / filesystem-mcp）
 ├── docs/adr/              # 架构决策记录（Architecture Decision Records）
 ├── AGENTS.md              # AI 协作工程规范与安全红线
 └── CONTRIBUTING.md        # 贡献指南
@@ -143,8 +157,7 @@ skrun/
 - [x] 项目初始化、核心包接口设计、路径安全校验与 ADR 决策文档体系
 - [x] **v0.1.0 (MVP)**：Docker SDK 后端 + 温池复用 + `skill.yaml` 解析 + 命令模板执行 + `~/.agents/skills` 同步 + CLI (`doctor` / `install` / `list` / `run` / `remove`)
 - [x] **v0.2.0**：统一 MCP Gateway（`stdio` / `Streamable HTTP`，动态发现与 MCP Roots）+ `mode: mcp-stdio` 容器透传 + 纯 Go SQLite 审计日志（`skrun serve` / `skrun audit`）
-- [ ] **v0.3.0**：Secret Broker 密钥托管 + 域名白名单出站代理 + Bubble Tea TUI 管理面板 + `skrun client connect`
-- [ ] **v0.4.0**：`RemoteBackend`（远端 Docker 支持）
+- [x] **v0.3.0**：Secret Broker 本地加密密钥托管（`skrun secret`）+ 域名白名单出站代理与防 SSRF（`network: allowlist`）+ 多客户端无损接入（`skrun client connect`）+ Bubble Tea 内嵌 TUI 管理面板（`skrun ui`）
 
 ---
 
