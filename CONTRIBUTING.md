@@ -2,6 +2,11 @@
 
 感谢你对 `skrun` 的关注与贡献！无论是修复 Bug、完善核心引擎，还是封装一个新的容器化 Skill，我们都非常欢迎。
 
+开始前请先阅读：
+- 开发者文档：[`docs/developer-guide.md`](./docs/developer-guide.md)（模块边界、与 `skrun-skills` 联调指南、扩展说明）
+- 工程规范与安全红线：[`AGENTS.md`](./AGENTS.md)
+- 架构决策记录：[`docs/adr/README.md`](./docs/adr/README.md)
+
 ## 开发工作流
 
 1. **先建 Issue / 认领 Issue**：在动手前先确认对应 Issue，重大架构改动需先在 `docs/adr/` 提交 ADR 提案。
