@@ -964,6 +964,8 @@ func TestCLI_RemoteTapWorkflowAndInstallResolution(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &taps); err != nil || len(taps) != 1 || taps[0].Name != "official" {
 		t.Fatalf("unexpected taps list after remove: err=%v taps=%+v", err, taps)
 	}
+}
+
 func TestCLI_UI_NonTTYGuardAndDependencyWiring(t *testing.T) {
 	t.Run("exits cleanly with error when stdout/stdin is not a TTY", func(t *testing.T) {
 		a, _, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
