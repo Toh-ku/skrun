@@ -13,13 +13,17 @@
 | [ADR-0005](./0005-agents-skills-sync-target-and-ownership.md) | SKILL.md 默认同步至跨 Agent 共享目录 `~/.agents/skills` 及所有权隔离 | Accepted | 2026-12-21 |
 | [ADR-0006](./0006-official-mcp-go-sdk-and-transport-security.md) | 采用官方 Go MCP SDK 构建统一网关及传输层安全边界 | Accepted | 2026-12-21 |
 | [ADR-0007](./0007-gateway-dynamic-discovery-and-workspace-roots.md) | 网关动态 Skill 发现与 MCP Roots 工作区授权策略 | Accepted | 2026-12-21 |
-| [ADR-0008](./0008-mcp-stdio-container-passthrough.md) | `mode: mcp-stdio` 容器透传会话模型与 `skill.yaml` 契约扩展 | Accepted | 2026-12-21 |
+| [ADR-0008](./0008-mcp-stdio-container-passthrough.md) | `mode: mcp-stdio` 容器透传会话模型与 `skill.yaml` 契约扩展 | Superseded by ADR-0015 | 2026-12-21 |
 | [ADR-0009](./0009-sqlite-audit-log-and-redaction.md) | 纯 Go SQLite 审计日志存储 Schema 与脱敏规范 | Accepted | 2026-12-21 |
 | [ADR-0010](./0010-secret-broker-encryption-and-skill-grants.md) | Secret Broker 本地加密存储与按 Skill 显式授权模型 | Accepted | 2026-12-21 |
 | [ADR-0011](./0011-egress-allowlist-proxy-and-ssrf-defense.md) | 域名白名单出站代理（`network: allowlist`）与容器防绕过/防 SSRF 网络模型 | Accepted | 2026-12-21 |
 | [ADR-0012](./0012-client-connect-mcp-config-injection.md) | `skrun client connect` 多客户端 MCP 配置无损注入与回滚策略 | Accepted | 2026-12-21 |
 | [ADR-0013](./0013-bubble-tea-embedded-tui-architecture.md) | 基于 Bubble Tea 的单二进制内嵌 TUI 管理面板（`skrun ui`）架构边界 | Accepted | 2026-12-21 |
 | [ADR-0014](./0014-remote-git-tap-client-and-security.md) | 远端 Git Tap 客户端拉取机制、本地缓存布局与供应链防混淆规则 | Accepted | 2026-12-23 |
+| [ADR-0015](./0015-remove-mcp-stdio-passthrough-mode.md) | 移除 `mode: mcp-stdio` 透传模式并聚焦容器化 Agent Skills 定位 | Accepted | 2026-12-23 |
+| [ADR-0016](./0016-entrypoint-allowlist-and-unified-exec-model.md) | `skill.yaml` 收敛为 `entrypoints` 白名单与原始 `argv` 统一执行模型 | Accepted | 2026-12-23 |
+| [ADR-0017](./0017-full-skill-docs-sync-and-managed-manifest.md) | 完整 `agentskills.io` 纯文档资产目录同步与清单化托管清理 | Accepted | 2026-12-23 |
+| [ADR-0018](./0018-configurable-sandbox-resources-and-timeout-eviction.md) | 可配置沙箱资源上限与温池执行超时自动驱逐机制 | Accepted | 2026-12-23 |
 
 ## 状态说明
 

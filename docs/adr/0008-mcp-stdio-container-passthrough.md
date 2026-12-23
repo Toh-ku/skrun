@@ -1,6 +1,6 @@
 # ADR-0008: `mode: mcp-stdio` 容器透传会话模型与 `skill.yaml` 契约扩展
 
-- **状态**：Accepted
+- **状态**：Superseded by [ADR-0015](./0015-remove-mcp-stdio-passthrough-mode.md)
 - **日期**：2026-12-21
 - **关联模块**：`internal/spec`、`internal/runtime`、`internal/gateway`
 - **关联决策**：细化 [ADR-0001](./0001-oci-container-runtime-and-pluggable-backend.md) 第 2 条「MCP 透传模式」与 [ADR-0003](./0003-zero-copy-data-plane-and-sandbox-security.md)
