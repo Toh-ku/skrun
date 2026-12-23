@@ -12,10 +12,11 @@ import (
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/secret"
+	"github.com/tohku/skrun/internal/tui"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=v0.3.0".
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,6 +56,7 @@ func main() {
 		newGateway: func(cfg gateway.Config) (gateway.Server, error) {
 			return gateway.NewUnifiedServer(cfg)
 		},
+		runTUI:         tui.Run,
 		executablePath: os.Executable,
 		getwd:          os.Getwd,
 		getenv:         os.LookupEnv,
