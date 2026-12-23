@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 const homeConfigFilename = "config.json"
@@ -19,9 +20,19 @@ type SyncClientConfig struct {
 	SkillsDir   string   `json:"skills_dir"`
 }
 
+// TapConfig persists metadata for a registered remote Git Tap repository in $SKRUN_HOME/config.json.
+type TapConfig struct {
+	Name      string    `json:"name"`
+	URL       string    `json:"url"`
+	Branch    string    `json:"branch,omitempty"`
+	Commit    string    `json:"commit,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
 // HomeConfig stores persistent user preferences under $SKRUN_HOME/config.json.
 type HomeConfig struct {
 	SyncClients []SyncClientConfig `json:"sync_clients,omitempty"`
+	Taps        []TapConfig        `json:"taps,omitempty"`
 }
 
 func loadHomeConfig(homeDir string) (*HomeConfig, error) {
@@ -49,6 +60,9 @@ func saveHomeConfig(homeDir string, cfg *HomeConfig) error {
 	}
 	sort.Slice(cfg.SyncClients, func(i, j int) bool {
 		return cfg.SyncClients[i].ID < cfg.SyncClients[j].ID
+	})
+	sort.Slice(cfg.Taps, func(i, j int) bool {
+		return cfg.Taps[i].Name < cfg.Taps[j].Name
 	})
 	if err := os.MkdirAll(homeDir, 0o755); err != nil {
 		return fmt.Errorf("create skrun home dir %q: %w", homeDir, err)
