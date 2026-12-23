@@ -692,3 +692,32 @@ tools:
 		}
 	})
 }
+
+func TestDockerBackend_ListManagedContainers(t *testing.T) {
+	fake := newFakeDockerClient()
+	fake.listedOrphans = []types.Container{
+		{
+			ID:      "abcdef1234567890",
+			Image:   "jrottenberg/ffmpeg:6-alpine",
+			State:   "running",
+			Status:  "Up 2 minutes",
+			Created: 1700000000,
+			Labels: map[string]string{
+				LabelManagedBy: ManagedByValue,
+				LabelSkillName: "media-kit",
+				LabelSkillMode: spec.ModeCommand,
+			},
+		},
+	}
+
+	backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+	defer backend.Close()
+
+	list, err := backend.ListManagedContainers(context.Background())
+	if err != nil {
+		t.Fatalf("ListManagedContainers: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != "abcdef123456" || list[0].SkillName != "media-kit" || list[0].Mode != spec.ModeCommand {
+		t.Errorf("unexpected managed containers: %+v", list)
+	}
+}

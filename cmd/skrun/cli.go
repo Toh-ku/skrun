@@ -24,6 +24,7 @@ import (
 	"github.com/tohku/skrun/internal/runtime/egress"
 	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
+	"github.com/tohku/skrun/internal/tui"
 )
 
 // cliBackend narrows runtime.DockerBackend so CLI commands remain cleanly testable.
@@ -59,6 +60,8 @@ type app struct {
 	newConnectors   func() ([]registry.ClientConnector, error)
 	newTapManager   func() (*registry.TapManager, error)
 	newGateway      func(cfg gateway.Config) (gateway.Server, error)
+	runTUI          func(ctx context.Context, cfg tui.Config) error
+	isTTY           func() bool
 	executablePath  func() (string, error)
 	getwd           func() (string, error)
 	getenv          func(string) (string, bool)
@@ -97,6 +100,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.cmdSecret(ctx, args[1:])
 	case "audit":
 		return a.cmdAudit(ctx, args[1:])
+	case "ui", "tui":
+		return a.cmdUI(ctx, args[1:])
 	default:
 		fmt.Fprintf(a.stderr, "unknown command: %s\n\n", args[0])
 		a.printUsage()
@@ -121,6 +126,7 @@ Commands:
   client     Connect or disconnect AI clients (Claude, Cursor, Codex, Gemini)
   secret     Manage encrypted secrets and per-skill secret grants
   audit      View local skill invocation audit logs
+  ui         Open the interactive Bubble Tea management dashboard
   version    Print version information
 `)
 }
@@ -2009,6 +2015,91 @@ Examples:
   skrun secret set OPENAI_API_KEY --skill summarizer
   skrun secret list
 `)
+}
+
+func (a *app) cmdUI(ctx context.Context, args []string) int {
+	for _, arg := range args {
+		if isHelpFlag(arg) {
+			fmt.Fprint(a.stdout, `Usage:
+  skrun ui
+
+Opens the embedded Bubble Tea management dashboard (requires an interactive TTY):
+  1:Skills   Inspect installed skills, view SKILL.md workflows, and uninstall
+  2:Audit    Browse and filter local SQLite invocation audit logs
+  3:Secrets  Inspect secret metadata (masked) and manage per-skill grants
+  4:Runtime  Inspect container engine health and purge exited managed containers
+`)
+			return 0
+		}
+		fmt.Fprintf(a.stderr, "error: unknown flag or argument for ui: %s\n", arg)
+		return 1
+	}
+
+	if !a.isInteractiveTerminal() {
+		fmt.Fprintln(a.stderr, "error: skrun ui requires an interactive terminal (TTY)")
+		return 1
+	}
+
+	mgr, err := a.newManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize skill manager: %v\n", err)
+		return 1
+	}
+
+	var auditReader tui.AuditReader
+	if a.newAuditLogger != nil {
+		if al, aerr := a.newAuditLogger(); aerr == nil {
+			defer al.Close()
+			auditReader = al
+		}
+	}
+
+	var secretMgr tui.SecretManager
+	if a.newSecretStore != nil {
+		if ss, serr := a.newSecretStore(); serr == nil {
+			secretMgr = ss
+		}
+	}
+
+	var runtimeInsp tui.RuntimeInspector
+	if a.newBackend != nil {
+		if b, berr := a.newBackend(); berr == nil {
+			defer b.Close()
+			if insp, ok := b.(tui.RuntimeInspector); ok {
+				runtimeInsp = insp
+			}
+		}
+	}
+
+	runner := a.runTUI
+	if runner == nil {
+		runner = tui.Run
+	}
+	if err := runner(ctx, tui.Config{
+		Skills:  mgr,
+		Audit:   auditReader,
+		Secrets: secretMgr,
+		Runtime: runtimeInsp,
+		Version: version,
+		Input:   a.stdin,
+		Output:  a.stdout,
+	}); err != nil {
+		fmt.Fprintf(a.stderr, "error: run TUI dashboard: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (a *app) isInteractiveTerminal() bool {
+	if a.isTTY != nil {
+		return a.isTTY()
+	}
+	inFile, okIn := a.stdin.(*os.File)
+	outFile, okOut := a.stdout.(*os.File)
+	if !okIn || !okOut {
+		return false
+	}
+	return term.IsTerminal(int(inFile.Fd())) && term.IsTerminal(int(outFile.Fd()))
 }
 
 func (a *app) cmdAudit(ctx context.Context, args []string) int {

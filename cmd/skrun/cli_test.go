@@ -19,6 +19,7 @@ import (
 	"github.com/tohku/skrun/internal/runtime/egress"
 	"github.com/tohku/skrun/internal/secret"
 	"github.com/tohku/skrun/internal/spec"
+	"github.com/tohku/skrun/internal/tui"
 )
 
 type stubBackend struct {
@@ -963,4 +964,41 @@ func TestCLI_RemoteTapWorkflowAndInstallResolution(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &taps); err != nil || len(taps) != 1 || taps[0].Name != "official" {
 		t.Fatalf("unexpected taps list after remove: err=%v taps=%+v", err, taps)
 	}
+func TestCLI_UI_NonTTYGuardAndDependencyWiring(t *testing.T) {
+	t.Run("exits cleanly with error when stdout/stdin is not a TTY", func(t *testing.T) {
+		a, _, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
+		if code := a.run(context.Background(), []string{"ui"}); code != 1 {
+			t.Fatalf("non-TTY ui exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "requires an interactive terminal (TTY)") {
+			t.Errorf("unexpected non-TTY error: %s", stderr.String())
+		}
+	})
+
+	t.Run("wires manager, audit, and secret vault into tui.Run when TTY is available", func(t *testing.T) {
+		backend := &stubBackend{}
+		a, _, stderr, _, _ := newTestApp(t, "", backend, nil)
+		a.isTTY = func() bool { return true }
+
+		var captured tui.Config
+		called := false
+		a.runTUI = func(ctx context.Context, cfg tui.Config) error {
+			called = true
+			captured = cfg
+			return nil
+		}
+
+		if code := a.run(context.Background(), []string{"ui"}); code != 0 {
+			t.Fatalf("ui exit code = %d, stderr=%s", code, stderr.String())
+		}
+		if !called {
+			t.Fatal("expected runTUI to be called")
+		}
+		if captured.Skills == nil || captured.Audit == nil || captured.Secrets == nil {
+			t.Errorf("expected Skills/Audit/Secrets wired into tui.Config, got %+v", captured)
+		}
+		if !backend.closed {
+			t.Error("expected backend.Close() after ui exits")
+		}
+	})
 }

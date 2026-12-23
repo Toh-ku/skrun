@@ -183,6 +183,46 @@ func (b *DockerBackend) InspectEngine(ctx context.Context) (*EngineInfo, error) 
 	}, nil
 }
 
+// ListManagedContainers returns all containers carrying the `managed-by=skrun` label.
+func (b *DockerBackend) ListManagedContainers(ctx context.Context) ([]ManagedContainer, error) {
+	if err := b.checkOpen(); err != nil {
+		return nil, err
+	}
+	checkCtx, cancel := withDefaultTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	f := filters.NewArgs(filters.Arg("label", LabelManagedBy+"="+ManagedByValue))
+	containers, err := b.cli.ContainerList(checkCtx, container.ListOptions{
+		All:     true,
+		Filters: f,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list managed containers: %w", err)
+	}
+
+	out := make([]ManagedContainer, 0, len(containers))
+	for _, c := range containers {
+		shortID := c.ID
+		if len(shortID) > 12 {
+			shortID = shortID[:12]
+		}
+		var created time.Time
+		if c.Created > 0 {
+			created = time.Unix(c.Created, 0).UTC()
+		}
+		out = append(out, ManagedContainer{
+			ID:        shortID,
+			SkillName: c.Labels[LabelSkillName],
+			Mode:      c.Labels[LabelSkillMode],
+			Image:     c.Image,
+			State:     c.State,
+			Status:    c.Status,
+			Created:   created,
+		})
+	}
+	return out, nil
+}
+
 // PurgeManagedContainers removes containers carrying the `managed-by=skrun` label.
 // When includeRunning is false, only non-running (exited/dead/created) zombie containers
 // are removed so concurrent `skrun serve` sessions are not disrupted.
