@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 官方 Skill 仓库 (Toh-ku/skrun-skills)
+    url: https://github.com/Toh-ku/skrun-skills
+    about: 浏览官方容器化 Skill，或提交新的官方 Git Tap Skill
+  - name: 架构决策记录 (ADR)
+    url: https://github.com/Toh-ku/skrun/blob/main/docs/adr/README.md
+    about: 查阅 skrun 的核心架构设计、契约规范与安全模型决策
+  - name: 开发者文档
+    url: https://github.com/Toh-ku/skrun/blob/main/docs/developer-guide.md
+    about: 查看模块边界、本地联调步骤与扩展开发指南

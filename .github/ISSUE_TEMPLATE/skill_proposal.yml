@@ -1,0 +1,50 @@
+name: 新 Skill 提案
+description: 建议新增示例 Skill，或讨论官方容器化 Skill 的封装方案
+title: "[Skill]: "
+labels: ["skill"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        如果是面向日常使用的通用容器化 Skill，也欢迎直接前往官方 Skill 仓库 [`Toh-ku/skrun-skills`](https://github.com/Toh-ku/skrun-skills) 提 Issue 或 PR；若是面向本仓库 `examples/` 的示例 Skill 或需要运行时能力配合，请在此提交。
+
+  - type: input
+    id: skill_name
+    attributes:
+      label: Skill 名称
+      description: 建议使用小写字母与连字符（kebab-case）
+      placeholder: 例如：semgrep-scan / pdf-extract
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 预期接入模式
+      options:
+        - "mode: command（结构化 argv 命令模板）"
+        - "mode: mcp-stdio（上游 MCP Server 容器透传）"
+        - "待讨论"
+    validations:
+      required: true
+
+  - type: textarea
+    id: purpose
+    attributes:
+      label: 工具用途与典型场景
+      description: 该 Skill 解决什么问题？会暴露哪些典型 Tools 或工作流？
+    validations:
+      required: true
+
+  - type: textarea
+    id: runtime_requirements
+    attributes:
+      label: 镜像与最小权限需求
+      description: 说明拟使用的 OCI 基础镜像，以及所需的最小权限声明。
+      value: |
+        - 镜像来源: (例如 ghcr.io/... 或自定义 Dockerfile)
+        - 网络权限 (`network`): `none` / `allowlist`（列出所需域名）
+        - 工作区权限 (`workspace`): `none` / `ro` / `rw`
+        - 所需密钥 (`secrets`): 无 / 列出环境变量名
+    validations:
+      required: false

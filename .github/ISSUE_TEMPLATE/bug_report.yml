@@ -1,0 +1,83 @@
+name: Bug 报告
+description: 反馈 skrun 运行错误、安全边界异常或客户端集成问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！提交前请先搜索已有 Issue，并**务必脱敏日志中的 Secret、Token 或敏感路径**。
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响模块 / 命令
+      description: 请选择最接近问题发生位置的命令或模块
+      options:
+        - "skrun run / 容器执行与温池 (internal/runtime)"
+        - "skrun serve / 统一 MCP 网关 (internal/gateway)"
+        - "skrun tap / install / remove (internal/registry)"
+        - "skrun client connect / SKILL.md 同步 (internal/registry)"
+        - "skrun secret / 密钥管理 (internal/secret)"
+        - "skrun audit / 审计日志 (internal/audit)"
+        - "skrun ui / TUI 面板 (internal/tui)"
+        - "skill.yaml 校验与解析 (internal/spec)"
+        - "skrun doctor / CLI 其他"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请清晰描述实际发生了什么，以及你期望的行为是什么。
+      placeholder: |
+        **实际行为：**
+        ...
+
+        **预期行为：**
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 列出可以稳定复现该问题的最小命令序列或操作步骤。
+      placeholder: |
+        1. 执行 `skrun ...`
+        2. 传入参数 ...
+        3. 出现错误 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请提供操作系统、容器引擎及 skrun 版本信息（建议直接粘贴 `skrun doctor` 输出）。
+      value: |
+        - OS / Arch: (例如 Windows 11 amd64 / macOS arm64 / Ubuntu 24.04)
+        - 容器引擎: (Docker Desktop / Docker Engine / Podman / OrbStack / Colima 及版本)
+        - skrun 版本: (`skrun version`)
+        - AI 客户端（如涉及）: (Claude Code / Cursor / Codex / Gemini CLI / Antigravity)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志与配置片段
+      description: 请附上报错输出、`skrun doctor` 结果或最小 `skill.yaml` 片段（请确保已移除密钥和 Token）。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认日志与配置片段中不包含任何 Secret / Token 明文
+          required: true
