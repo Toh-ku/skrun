@@ -57,6 +57,7 @@ type app struct {
 	newAuditLogger  func() (cliAuditLogger, error)
 	newSecretStore  func() (cliSecretStore, error)
 	newConnectors   func() ([]registry.ClientConnector, error)
+	newTapManager   func() (*registry.TapManager, error)
 	newGateway      func(cfg gateway.Config) (gateway.Server, error)
 	executablePath  func() (string, error)
 	getwd           func() (string, error)
@@ -88,6 +89,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.cmdRemove(ctx, args[1:])
 	case "serve":
 		return a.cmdServe(ctx, args[1:])
+	case "tap", "taps":
+		return a.cmdTap(ctx, args[1:])
 	case "client", "clients":
 		return a.cmdClient(ctx, args[1:])
 	case "secret", "secrets":
@@ -114,6 +117,7 @@ Commands:
   run        Execute a skill tool inside a sandboxed container
   remove     Uninstall a skill and clean up its synced SKILL.md
   serve      Start the unified MCP gateway (stdio or Streamable HTTP)
+  tap        Manage remote Git Tap skill indexes (add, list, update, remove, search)
   client     Connect or disconnect AI clients (Claude, Cursor, Codex, Gemini)
   secret     Manage encrypted secrets and per-skill secret grants
   audit      View local skill invocation audit logs
@@ -235,6 +239,33 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) int {
 		}
 	}
 
+	if a.newTapManager != nil {
+		tm, terr := a.newTapManager()
+		if terr != nil {
+			fmt.Fprintf(a.stdout, "  [FAIL] Remote Git taps: %v\n", terr)
+			hasFailure = true
+		} else {
+			if gitVer, gerr := tm.CheckGit(ctx); gerr != nil {
+				fmt.Fprintf(a.stdout, "  [INFO] Git client: unavailable (%v; required for `skrun tap add/update`)\n", gerr)
+			} else {
+				fmt.Fprintf(a.stdout, "  [OK]   Git client: %s\n", gitVer)
+			}
+			taps, lerr := tm.List(ctx)
+			if lerr != nil {
+				fmt.Fprintf(a.stdout, "  [FAIL] Remote taps: %v\n", lerr)
+				hasFailure = true
+			} else if len(taps) == 0 {
+				fmt.Fprintln(a.stdout, "  [INFO] Remote taps: (none; run `skrun tap add <name> <git-url>`)")
+			} else {
+				totalSkills := 0
+				for _, t := range taps {
+					totalSkills += t.SkillCount
+				}
+				fmt.Fprintf(a.stdout, "  [OK]   Remote taps: %d configured (%d skill(s) cached)\n", len(taps), totalSkills)
+			}
+		}
+	}
+
 	if hasFailure {
 		return 1
 	}
@@ -254,12 +285,12 @@ func (a *app) cmdInstall(ctx context.Context, args []string) int {
 		switch {
 		case isHelpFlag(arg):
 			fmt.Fprint(a.stdout, `Usage:
-  skrun install [-y|--yes] [-f|--force] [--tap <dir>] <path-or-name>
+  skrun install [-y|--yes] [-f|--force] [--tap <name-or-dir>] <path|tap/skill|name>
 
 Options:
-  -y, --yes         Skip interactive permission confirmation
-  -f, --force       Overwrite an existing unmanaged SKILL.md in ~/.agents/skills
-      --tap <dir>   Local tap directory for resolving skill names (defaults to ./examples if present)
+  -y, --yes                   Skip interactive permission confirmation
+  -f, --force                 Overwrite an existing unmanaged SKILL.md in ~/.agents/skills
+      --tap <name-or-dir>     Registered remote tap name or local directory (defaults to taps / ./examples)
 `)
 			return 0
 		case arg == "-y" || arg == "--yes":
@@ -268,7 +299,7 @@ Options:
 			force = true
 		case arg == "--tap":
 			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "error: --tap requires a directory path")
+				fmt.Fprintln(a.stderr, "error: --tap requires a tap name or directory path")
 				return 1
 			}
 			i++
@@ -288,21 +319,11 @@ Options:
 	}
 
 	if target == "" {
-		fmt.Fprintln(a.stderr, "error: skill path or name is required (e.g. skrun install ./examples/media-kit)")
+		fmt.Fprintln(a.stderr, "error: skill path or name is required (e.g. skrun install ./examples/media-kit or skrun install official/media-kit)")
 		return 1
 	}
 
-	if tapDir == "" {
-		if wd, err := a.getwd(); err == nil {
-			candidate := filepath.Join(wd, "examples")
-			if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
-				tapDir = candidate
-			}
-		}
-	}
-
-	reg := registry.NewLocalTapRegistry(tapDir)
-	pkg, err := reg.Fetch(ctx, target)
+	pkg, err := a.resolveInstallPackage(ctx, target, tapDir)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return 1
@@ -955,6 +976,338 @@ Examples:
   skrun serve
   skrun serve --workspace /path/to/project
   skrun serve --transport http --addr 127.0.0.1:8765 --token my-local-token
+`)
+}
+
+func (a *app) resolveInstallPackage(ctx context.Context, target, tapRef string) (*registry.SkillPackage, error) {
+	// 1. Direct local path (explicit relative/absolute path or existing skill directory on disk).
+	isExplicitLocalPath := strings.HasPrefix(target, ".") || filepath.IsAbs(target) || strings.Contains(target, `\`)
+	if isExplicitLocalPath {
+		return registry.LoadPackageFromDir(target)
+	}
+	if info, err := os.Stat(target); err == nil && info.IsDir() {
+		if _, merr := os.Stat(filepath.Join(target, registry.ManifestFilename)); merr == nil {
+			return registry.LoadPackageFromDir(target)
+		}
+	}
+
+	// 2. Registered remote Git Taps (`<tap>/<skill>`, `--tap <tap-name>`, or unambiguous bare name).
+	if a.newTapManager != nil {
+		tm, terr := a.newTapManager()
+		if terr == nil {
+			pkg, _, rerr := tm.ResolveSkill(ctx, target, tapRef)
+			if rerr == nil {
+				return pkg, nil
+			}
+			if errors.Is(rerr, registry.ErrAmbiguousSkill) || errors.Is(rerr, registry.ErrTapNotFound) {
+				return nil, rerr
+			}
+			if !errors.Is(rerr, registry.ErrSkillNotFoundInTaps) {
+				// If user explicitly targeted a registered tap via --tap <name>, surface that error directly.
+				if tapRef != "" && tm.HasTap(tapRef) {
+					return nil, rerr
+				}
+			}
+		}
+	}
+
+	// 3. Local tap directory fallback (`--tap <dir>` or `./examples` if present).
+	localDir := tapRef
+	if localDir == "" {
+		if wd, err := a.getwd(); err == nil {
+			candidate := filepath.Join(wd, "examples")
+			if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
+				localDir = candidate
+			}
+		}
+	}
+	return registry.NewLocalTapRegistry(localDir).Fetch(ctx, target)
+}
+
+func (a *app) cmdTap(ctx context.Context, args []string) int {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		a.printTapUsage()
+		return 0
+	}
+	if a.newTapManager == nil {
+		fmt.Fprintln(a.stderr, "error: remote tap manager is not configured")
+		return 1
+	}
+
+	tm, err := a.newTapManager()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: initialize tap manager: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "add":
+		return a.cmdTapAdd(ctx, tm, args[1:])
+	case "list", "ls":
+		return a.cmdTapList(ctx, tm, args[1:])
+	case "update", "sync":
+		return a.cmdTapUpdate(ctx, tm, args[1:])
+	case "remove", "rm", "delete":
+		return a.cmdTapRemove(ctx, tm, args[1:])
+	case "search":
+		return a.cmdTapSearch(ctx, tm, args[1:])
+	default:
+		fmt.Fprintf(a.stderr, "error: unknown tap subcommand %q\n\n", args[0])
+		a.printTapUsage()
+		return 1
+	}
+}
+
+func (a *app) cmdTapAdd(ctx context.Context, tm *registry.TapManager, args []string) int {
+	var (
+		branch     string
+		positional []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun tap add <name> <git-url> [--branch <branch>]")
+			return 0
+		case arg == "-b" || arg == "--branch":
+			if i+1 >= len(args) {
+				fmt.Fprintf(a.stderr, "error: %s requires a branch name\n", arg)
+				return 1
+			}
+			i++
+			branch = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--branch="):
+			branch = strings.TrimSpace(strings.TrimPrefix(arg, "--branch="))
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for tap add: %s\n", arg)
+			return 1
+		default:
+			positional = append(positional, arg)
+		}
+	}
+
+	if len(positional) != 2 {
+		fmt.Fprintln(a.stderr, "error: expected `<name> <git-url>` (e.g. skrun tap add official https://github.com/Toh-ku/skrun-tap.git)")
+		return 1
+	}
+
+	info, err := tm.Add(ctx, positional[0], positional[1], branch)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: add tap %q: %v\n", positional[0], err)
+		return 1
+	}
+
+	branchLabel := info.Branch
+	if branchLabel == "" {
+		branchLabel = "default"
+	}
+	fmt.Fprintf(a.stdout, "Added tap %q (%s, branch=%s, commit=%s, %d skill(s) available)\n",
+		info.Name, info.URL, branchLabel, info.Commit, info.SkillCount)
+	return 0
+}
+
+func (a *app) cmdTapList(ctx context.Context, tm *registry.TapManager, args []string) int {
+	var jsonOut bool
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun tap list [--json]")
+			return 0
+		case arg == "--json":
+			jsonOut = true
+		default:
+			fmt.Fprintf(a.stderr, "error: unknown flag for tap list: %s\n", arg)
+			return 1
+		}
+	}
+
+	taps, err := tm.List(ctx)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: list taps: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		if taps == nil {
+			taps = []registry.TapInfo{}
+		}
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(taps); err != nil {
+			fmt.Fprintf(a.stderr, "error: encode taps json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(taps) == 0 {
+		fmt.Fprintln(a.stdout, "No remote taps configured. Try: skrun tap add official https://github.com/Toh-ku/skrun-tap.git")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tBRANCH\tCOMMIT\tSKILLS\tUPDATED\tURL")
+	for _, t := range taps {
+		br := t.Branch
+		if br == "" {
+			br = "-"
+		}
+		cm := t.Commit
+		if cm == "" {
+			cm = "-"
+		}
+		ts := "-"
+		if !t.UpdatedAt.IsZero() {
+			ts = t.UpdatedAt.UTC().Format("2006-01-02 15:04:05Z")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n", t.Name, br, cm, t.SkillCount, ts, t.URL)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) cmdTapUpdate(ctx context.Context, tm *registry.TapManager, args []string) int {
+	var targetName string
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun tap update [name]")
+			return 0
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for tap update: %s\n", arg)
+			return 1
+		default:
+			if targetName != "" {
+				fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", arg)
+				return 1
+			}
+			targetName = arg
+		}
+	}
+
+	results, err := tm.Update(ctx, targetName)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: update tap: %v\n", err)
+		return 1
+	}
+	if len(results) == 0 {
+		fmt.Fprintln(a.stdout, "No remote taps configured.")
+		return 0
+	}
+
+	for _, r := range results {
+		if r.Changed {
+			fmt.Fprintf(a.stdout, "Updated tap %q: %s -> %s (%d skill(s))\n", r.Name, r.OldCommit, r.NewCommit, r.SkillCount)
+		} else {
+			fmt.Fprintf(a.stdout, "Tap %q is already up to date at %s (%d skill(s))\n", r.Name, r.NewCommit, r.SkillCount)
+		}
+	}
+	return 0
+}
+
+func (a *app) cmdTapRemove(ctx context.Context, tm *registry.TapManager, args []string) int {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		fmt.Fprintln(a.stdout, "Usage: skrun tap remove <name>")
+		if len(args) == 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(a.stderr, "error: unexpected extra argument: %s\n", args[1])
+		return 1
+	}
+
+	if err := tm.Remove(ctx, args[0]); err != nil {
+		fmt.Fprintf(a.stderr, "error: remove tap %q: %v\n", args[0], err)
+		return 1
+	}
+	fmt.Fprintf(a.stdout, "Removed tap %q and cleaned up its local cache.\n", args[0])
+	return 0
+}
+
+func (a *app) cmdTapSearch(ctx context.Context, tm *registry.TapManager, args []string) int {
+	var (
+		keyword string
+		jsonOut bool
+	)
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(a.stdout, "Usage: skrun tap search [keyword] [--json]")
+			return 0
+		case arg == "--json":
+			jsonOut = true
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(a.stderr, "error: unknown flag for tap search: %s\n", arg)
+			return 1
+		default:
+			if keyword != "" {
+				keyword += " " + arg
+			} else {
+				keyword = arg
+			}
+		}
+	}
+
+	entries, err := tm.Search(ctx, keyword)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: search taps: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		if entries == nil {
+			entries = []registry.TapSkillEntry{}
+		}
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			fmt.Fprintf(a.stderr, "error: encode tap search json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(entries) == 0 {
+		if keyword == "" {
+			fmt.Fprintln(a.stdout, "No skills found in configured taps. Add one with: skrun tap add <name> <git-url>")
+		} else {
+			fmt.Fprintf(a.stdout, "No skills matching %q found in configured taps.\n", keyword)
+		}
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TAP/SKILL\tVERSION\tMODE\tNETWORK\tDESCRIPTION")
+	for _, e := range entries {
+		ver := e.Version
+		if ver == "" {
+			ver = "-"
+		}
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%s\t%s\n",
+			e.Tap, e.Name, ver, e.Mode, e.Network, summarizeTableCell(e.Description, 60))
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func (a *app) printTapUsage() {
+	fmt.Fprint(a.stdout, `Usage:
+  skrun tap <subcommand> [arguments]
+
+Subcommands:
+  add <name> <git-url> [--branch <branch>]   Clone and register a remote Git Tap index
+  list [--json]                              List registered remote Git Taps
+  update [name]                              Fetch latest commits for one or all taps
+  remove <name>                              Remove a tap and its local cache
+  search [keyword] [--json]                  Search available skills across cached taps
+
+Examples:
+  skrun tap add official https://github.com/Toh-ku/skrun-tap.git
+  skrun tap search video
+  skrun install official/media-kit
+  skrun tap update
 `)
 }
 
