@@ -53,6 +53,9 @@ func main() {
 		newConnectors: func() ([]registry.ClientConnector, error) {
 			return registry.DefaultClientConnectors("")
 		},
+		newTapManager: func() (*registry.TapManager, error) {
+			return registry.NewTapManager()
+		},
 		newGateway: func(cfg gateway.Config) (gateway.Server, error) {
 			return gateway.NewUnifiedServer(cfg)
 		},

@@ -834,6 +834,136 @@ func TestCLI_ClientConnectListAndDisconnectWorkflow(t *testing.T) {
 	}
 }
 
+type fakeCLIGitClient struct {
+	cloneFn  func(repoURL, destDir, branch string) (string, string, error)
+	updateFn func(repoDir, branch string) (string, error)
+}
+
+func (f *fakeCLIGitClient) CheckInstalled(ctx context.Context) (string, error) {
+	return "git version 2.47.0", nil
+}
+
+func (f *fakeCLIGitClient) Clone(ctx context.Context, repoURL, destDir, branch string) (string, string, error) {
+	return f.cloneFn(repoURL, destDir, branch)
+}
+
+func (f *fakeCLIGitClient) Update(ctx context.Context, repoDir, branch string) (string, error) {
+	return f.updateFn(repoDir, branch)
+}
+
+func writeCLITapSkill(t *testing.T, skillsDir, name, desc string) {
+	t.Helper()
+	dir := filepath.Join(skillsDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "name: " + name + "\nversion: 1.0.0\ndescription: " + desc + "\nimage: alpine:3.20\ntools:\n  - name: ping\n    command: [\"echo\", \"ok\"]\n"
+	if err := os.WriteFile(filepath.Join(dir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registry.WorkflowFilename), []byte("# "+name+" workflow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCLI_RemoteTapWorkflowAndInstallResolution(t *testing.T) {
+	a, stdout, stderr, skrunHome, _ := newTestApp(t, "", &stubBackend{}, nil)
+
+	gitStub := &fakeCLIGitClient{
+		cloneFn: func(repoURL, destDir, branch string) (string, string, error) {
+			if strings.Contains(repoURL, "official") {
+				writeCLITapSkill(t, filepath.Join(destDir, "skills"), "remote-kit", "Official remote toolkit")
+				writeCLITapSkill(t, filepath.Join(destDir, "skills"), "dup-kit", "Official dup")
+				return "aa11bb2", "main", nil
+			}
+			writeCLITapSkill(t, filepath.Join(destDir, "skills"), "dup-kit", "Community dup")
+			return "cc33dd4", "main", nil
+		},
+		updateFn: func(repoDir, branch string) (string, error) {
+			return "ee55ff6", nil
+		},
+	}
+	a.newTapManager = func() (*registry.TapManager, error) {
+		return registry.NewTapManager(
+			registry.WithTapHomeDir(skrunHome),
+			registry.WithGitClient(gitStub),
+		)
+	}
+
+	// 1. Add two remote taps.
+	if code := a.run(context.Background(), []string{"tap", "add", "official", "https://github.com/Toh-ku/skrun-official.git"}); code != 0 {
+		t.Fatalf("tap add official failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `Added tap "official"`) || !strings.Contains(stdout.String(), "2 skill(s)") {
+		t.Errorf("unexpected tap add output: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"tap", "add", "community", "git@github.com:org/community.git"}); code != 0 {
+		t.Fatalf("tap add community failed: %s", stderr.String())
+	}
+
+	// 2. `skrun tap search` finds remote-kit cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"tap", "search", "remote", "--json"}); code != 0 {
+		t.Fatalf("tap search failed: %s", stderr.String())
+	}
+	var entries []registry.TapSkillEntry
+	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil || len(entries) != 1 || entries[0].Name != "remote-kit" {
+		t.Fatalf("unexpected tap search json: err=%v entries=%+v", err, entries)
+	}
+
+	// 3. `skrun install dup-kit` fails closed due to ambiguity across official & community.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"install", "-y", "dup-kit"}); code != 1 {
+		t.Fatalf("expected exit 1 on ambiguous bare skill install, got %d", code)
+	}
+	if !strings.Contains(stderr.String(), "ambiguous") {
+		t.Errorf("expected ambiguity error, got: %s", stderr.String())
+	}
+
+	// 4. `skrun install official/remote-kit` installs cleanly and records tap provenance.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"install", "-y", "official/remote-kit"}); code != 0 {
+		t.Fatalf("install official/remote-kit failed: %s", stderr.String())
+	}
+	mgr, _ := a.newManager()
+	inst, err := mgr.GetInstalled(context.Background(), "remote-kit")
+	if err != nil {
+		t.Fatalf("GetInstalled remote-kit: %v", err)
+	}
+	if inst.Meta.Source != "tap:official/remote-kit@aa11bb2" {
+		t.Errorf("install source = %q, want tap:official/remote-kit@aa11bb2", inst.Meta.Source)
+	}
+
+	// 5. `skrun tap update official`, `skrun tap list --json`, and `skrun tap remove community`.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"tap", "update", "official"}); code != 0 {
+		t.Fatalf("tap update failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "aa11bb2 -> ee55ff6") {
+		t.Errorf("unexpected tap update output: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"tap", "remove", "community"}); code != 0 {
+		t.Fatalf("tap remove failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	if code := a.run(context.Background(), []string{"tap", "list", "--json"}); code != 0 {
+		t.Fatalf("tap list --json failed: %s", stderr.String())
+	}
+	var taps []registry.TapInfo
+	if err := json.Unmarshal(stdout.Bytes(), &taps); err != nil || len(taps) != 1 || taps[0].Name != "official" {
+		t.Fatalf("unexpected taps list after remove: err=%v taps=%+v", err, taps)
+	}
 func TestCLI_UI_NonTTYGuardAndDependencyWiring(t *testing.T) {
 	t.Run("exits cleanly with error when stdout/stdin is not a TTY", func(t *testing.T) {
 		a, _, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
