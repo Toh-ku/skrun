@@ -546,9 +546,15 @@ tools:
 	}
 
 	// 2. Wait for idle TTL expiration and verify automatic container destruction.
-	deadline := time.Now().Add(1 * time.Second)
+	// onIdleTimeout deletes the pool entry before calling stopAndRemoveContainer,
+	// so wait until both pool eviction and Docker ContainerRemove have completed.
+	deadline := time.Now().Add(2 * time.Second)
+	var removedCount int
 	for time.Now().Before(deadline) {
-		if backend.WarmPoolSize() == 0 {
+		fake.mu.Lock()
+		removedCount = len(fake.removedIDs)
+		fake.mu.Unlock()
+		if backend.WarmPoolSize() == 0 && removedCount == 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -556,10 +562,6 @@ tools:
 	if backend.WarmPoolSize() != 0 {
 		t.Fatalf("expected warm pool to evict idle container after TTL, size = %d", backend.WarmPoolSize())
 	}
-
-	fake.mu.Lock()
-	removedCount := len(fake.removedIDs)
-	fake.mu.Unlock()
 	if removedCount != 1 {
 		t.Errorf("removed container count after TTL = %d, want 1", removedCount)
 	}
