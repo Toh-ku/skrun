@@ -19,6 +19,7 @@
 | [ADR-0011](./0011-egress-allowlist-proxy-and-ssrf-defense.md) | 域名白名单出站代理（`network: allowlist`）与容器防绕过/防 SSRF 网络模型 | Accepted | 2026-12-21 |
 | [ADR-0012](./0012-client-connect-mcp-config-injection.md) | `skrun client connect` 多客户端 MCP 配置无损注入与回滚策略 | Accepted | 2026-12-21 |
 | [ADR-0013](./0013-bubble-tea-embedded-tui-architecture.md) | 基于 Bubble Tea 的单二进制内嵌 TUI 管理面板（`skrun ui`）架构边界 | Accepted | 2026-12-21 |
+| [ADR-0014](./0014-remote-git-tap-client-and-security.md) | 远端 Git Tap 客户端拉取机制、本地缓存布局与供应链防混淆规则 | Accepted | 2026-12-23 |
 
 ## 状态说明
 
