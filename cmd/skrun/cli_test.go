@@ -1004,3 +1004,53 @@ func TestCLI_UI_NonTTYGuardAndDependencyWiring(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_RunMCPStdioGuidance(t *testing.T) {
+	a, stdout, stderr, _, _ := newTestApp(t, "", &stubBackend{}, nil)
+
+	skillDir := filepath.Join(t.TempDir(), "github-mcp")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `name: github-mcp
+version: 1.0.0
+description: Official GitHub MCP server
+image: ghcr.io/github/github-mcp-server:latest
+mode: mcp-stdio
+permissions:
+  network: allowlist
+  allowed_domains:
+    - api.github.com
+  workspace: none
+  secrets:
+    - GITHUB_PERSONAL_ACCESS_TOKEN
+`
+	if err := os.WriteFile(filepath.Join(skillDir, "skill.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# GitHub MCP\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := a.run(context.Background(), []string{"install", "-y", skillDir}); code != 0 {
+		t.Fatalf("install github-mcp failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "github-mcp"}); code != 0 {
+		t.Fatalf("skrun run github-mcp exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `uses mode "mcp-stdio"`) || !strings.Contains(stdout.String(), "skrun serve") {
+		t.Errorf("unexpected stdout for mcp-stdio inspect: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"run", "github-mcp", "list_issues"}); code != 1 {
+		t.Fatalf("skrun run github-mcp list_issues exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), `cannot invoke github-mcp/list_issues directly`) || !strings.Contains(stderr.String(), "skrun serve") {
+		t.Errorf("unexpected stderr for mcp-stdio direct tool call: %s", stderr.String())
+	}
+}

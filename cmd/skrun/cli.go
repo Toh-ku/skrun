@@ -561,6 +561,16 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 	}
 
 	skillSpec := installed.Package.Spec
+	if skillSpec.Mode == spec.ModeMCPStdio {
+		msg := fmt.Sprintf("skill %q uses mode %q; its tools are discovered dynamically over MCP.\nStart the unified gateway with `skrun serve` or connect your AI client via `skrun client connect <claude|cursor|codex|gemini>`.\n",
+			skillSpec.Name, spec.ModeMCPStdio)
+		if toolName != "" {
+			fmt.Fprintf(a.stderr, "error: cannot invoke %s/%s directly via `skrun run`: %s", skillSpec.Name, toolName, msg)
+			return 1
+		}
+		fmt.Fprint(a.stdout, msg)
+		return 0
+	}
 	if toolName == "" {
 		a.printSkillToolsHelp(skillSpec)
 		return 0
@@ -1093,7 +1103,7 @@ func (a *app) cmdTapAdd(ctx context.Context, tm *registry.TapManager, args []str
 	}
 
 	if len(positional) != 2 {
-		fmt.Fprintln(a.stderr, "error: expected `<name> <git-url>` (e.g. skrun tap add official https://github.com/Toh-ku/skrun-tap.git)")
+		fmt.Fprintln(a.stderr, "error: expected `<name> <git-url>` (e.g. skrun tap add official https://github.com/Toh-ku/skrun-skills.git)")
 		return 1
 	}
 
@@ -1147,7 +1157,7 @@ func (a *app) cmdTapList(ctx context.Context, tm *registry.TapManager, args []st
 	}
 
 	if len(taps) == 0 {
-		fmt.Fprintln(a.stdout, "No remote taps configured. Try: skrun tap add official https://github.com/Toh-ku/skrun-tap.git")
+		fmt.Fprintln(a.stdout, "No remote taps configured. Try: skrun tap add official https://github.com/Toh-ku/skrun-skills.git")
 		return 0
 	}
 
@@ -1310,7 +1320,7 @@ Subcommands:
   search [keyword] [--json]                  Search available skills across cached taps
 
 Examples:
-  skrun tap add official https://github.com/Toh-ku/skrun-tap.git
+  skrun tap add official https://github.com/Toh-ku/skrun-skills.git
   skrun tap search video
   skrun install official/media-kit
   skrun tap update
