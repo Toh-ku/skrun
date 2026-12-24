@@ -3,15 +3,27 @@ package spec
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
 
-// Default sandbox resource quotas applied when omitted in skill.yaml.
+// Default sandbox resource quotas and hard safety upper bounds per ADR-0003 and ADR-0018.
 const (
-	DefaultMemoryMB int64   = 512
-	DefaultCPUs     float64 = 1.0
+	DefaultMemoryMB   int64   = 512
+	DefaultCPUs       float64 = 1.0
+	DefaultTmpfsMB    int64   = 64
+	DefaultShmMB      int64   = 64
+	DefaultPidsLimit  int64   = 256
+	DefaultTimeoutSec int     = 300
+
+	MaxMemoryMB   int64   = 16384
+	MaxCPUs       float64 = 16.0
+	MaxTmpfsMB    int64   = 4096
+	MaxShmMB      int64   = 2048
+	MaxPidsLimit  int64   = 2048
+	MaxTimeoutSec int     = 3600
 )
 
 // NetworkMode defines the container network isolation policy for a skill.
@@ -80,6 +92,10 @@ type Permissions struct {
 	Secrets        []string        `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	MemoryMB       int64           `yaml:"memory_mb,omitempty" json:"memory_mb,omitempty"`
 	CPUs           float64         `yaml:"cpus,omitempty" json:"cpus,omitempty"`
+	TmpfsMB        int64           `yaml:"tmpfs_mb,omitempty" json:"tmpfs_mb,omitempty"`
+	ShmMB          int64           `yaml:"shm_mb,omitempty" json:"shm_mb,omitempty"`
+	PidsLimit      int64           `yaml:"pids_limit,omitempty" json:"pids_limit,omitempty"`
+	TimeoutSec     int             `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
 }
 
 // ToolSpec defines a single tool exposed by a command-mode skill.
@@ -112,6 +128,18 @@ func (s *SkillSpec) ApplyDefaults() {
 	}
 	if s.Permissions.CPUs == 0 {
 		s.Permissions.CPUs = DefaultCPUs
+	}
+	if s.Permissions.TmpfsMB == 0 {
+		s.Permissions.TmpfsMB = DefaultTmpfsMB
+	}
+	if s.Permissions.ShmMB == 0 {
+		s.Permissions.ShmMB = DefaultShmMB
+	}
+	if s.Permissions.PidsLimit == 0 {
+		s.Permissions.PidsLimit = DefaultPidsLimit
+	}
+	if s.Permissions.TimeoutSec == 0 {
+		s.Permissions.TimeoutSec = DefaultTimeoutSec
 	}
 	for i := range s.Tools {
 		for name, in := range s.Tools[i].Inputs {
@@ -234,11 +262,23 @@ func validatePermissions(p *Permissions) error {
 		seenSecrets[key] = struct{}{}
 	}
 
-	if p.MemoryMB < 0 {
-		return fmt.Errorf("permissions.memory_mb must be positive, got %d", p.MemoryMB)
+	if p.MemoryMB < 0 || p.MemoryMB > MaxMemoryMB {
+		return fmt.Errorf("permissions.memory_mb must be between 1 and %d, got %d", MaxMemoryMB, p.MemoryMB)
 	}
-	if p.CPUs < 0 {
-		return fmt.Errorf("permissions.cpus must be positive, got %v", p.CPUs)
+	if math.IsNaN(p.CPUs) || math.IsInf(p.CPUs, 0) || p.CPUs < 0 || p.CPUs > MaxCPUs {
+		return fmt.Errorf("permissions.cpus must be between 0 and %.0f, got %v", MaxCPUs, p.CPUs)
+	}
+	if p.TmpfsMB < 0 || p.TmpfsMB > MaxTmpfsMB {
+		return fmt.Errorf("permissions.tmpfs_mb must be between 1 and %d, got %d", MaxTmpfsMB, p.TmpfsMB)
+	}
+	if p.ShmMB < 0 || p.ShmMB > MaxShmMB {
+		return fmt.Errorf("permissions.shm_mb must be between 1 and %d, got %d", MaxShmMB, p.ShmMB)
+	}
+	if p.PidsLimit < 0 || p.PidsLimit > MaxPidsLimit {
+		return fmt.Errorf("permissions.pids_limit must be between 1 and %d, got %d", MaxPidsLimit, p.PidsLimit)
+	}
+	if p.TimeoutSec < 0 || p.TimeoutSec > MaxTimeoutSec {
+		return fmt.Errorf("permissions.timeout_sec must be between 1 and %d, got %d", MaxTimeoutSec, p.TimeoutSec)
 	}
 
 	return nil

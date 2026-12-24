@@ -289,8 +289,12 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 
 	execCtx := ctx
 	var cancel context.CancelFunc
-	if req.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+	timeout := req.Timeout
+	if timeout <= 0 && skill.Permissions.TimeoutSec > 0 {
+		timeout = time.Duration(skill.Permissions.TimeoutSec) * time.Second
+	}
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
@@ -326,6 +330,12 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 		execEnv,
 	)
 	if err != nil {
+		// Evict the warm-pool container when execution times out or is cancelled so
+		// orphaned in-container child processes (e.g. Chromium/FFmpeg) are terminated
+		// immediately on release (ADR-0018).
+		if execCtx.Err() != nil {
+			b.evictBrokenEntry(entry)
+		}
 		return nil, err
 	}
 

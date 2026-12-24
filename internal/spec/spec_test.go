@@ -146,6 +146,45 @@ tools:
 		if s.Permissions.CPUs != DefaultCPUs {
 			t.Errorf("CPUs = %v, want %v", s.Permissions.CPUs, DefaultCPUs)
 		}
+		if s.Permissions.TmpfsMB != DefaultTmpfsMB {
+			t.Errorf("TmpfsMB = %d, want %d", s.Permissions.TmpfsMB, DefaultTmpfsMB)
+		}
+		if s.Permissions.ShmMB != DefaultShmMB {
+			t.Errorf("ShmMB = %d, want %d", s.Permissions.ShmMB, DefaultShmMB)
+		}
+		if s.Permissions.PidsLimit != DefaultPidsLimit {
+			t.Errorf("PidsLimit = %d, want %d", s.Permissions.PidsLimit, DefaultPidsLimit)
+		}
+		if s.Permissions.TimeoutSec != DefaultTimeoutSec {
+			t.Errorf("TimeoutSec = %d, want %d", s.Permissions.TimeoutSec, DefaultTimeoutSec)
+		}
+	})
+
+	t.Run("accepts custom sandbox resource limits within ADR-0018 caps", func(t *testing.T) {
+		raw := `
+name: heavy-renderer
+image: ghcr.io/example/renderer:1.0
+permissions:
+  network: none
+  workspace: rw
+  memory_mb: 3072
+  cpus: 2.0
+  tmpfs_mb: 1024
+  shm_mb: 512
+  pids_limit: 512
+  timeout_sec: 600
+tools:
+  - name: render
+    command: ["render"]
+`
+		s, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if s.Permissions.MemoryMB != 3072 || s.Permissions.TmpfsMB != 1024 ||
+			s.Permissions.ShmMB != 512 || s.Permissions.PidsLimit != 512 || s.Permissions.TimeoutSec != 600 {
+			t.Errorf("unexpected custom permissions: %+v", s.Permissions)
+		}
 	})
 }
 
@@ -343,6 +382,71 @@ image: alpine:3.20
 mode: mcp-stdio
 `,
 			wantSub: "field mode not found",
+		},
+		{
+			name: "memory_mb above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+permissions:
+  memory_mb: 32768
+tools:
+  - name: ping
+    command: ["echo", "ok"]
+`,
+			wantSub: "permissions.memory_mb must be between 1 and",
+		},
+		{
+			name: "tmpfs_mb above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+permissions:
+  tmpfs_mb: 8192
+tools:
+  - name: ping
+    command: ["echo", "ok"]
+`,
+			wantSub: "permissions.tmpfs_mb must be between 1 and",
+		},
+		{
+			name: "shm_mb above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+permissions:
+  shm_mb: 4096
+tools:
+  - name: ping
+    command: ["echo", "ok"]
+`,
+			wantSub: "permissions.shm_mb must be between 1 and",
+		},
+		{
+			name: "pids_limit above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+permissions:
+  pids_limit: 4096
+tools:
+  - name: ping
+    command: ["echo", "ok"]
+`,
+			wantSub: "permissions.pids_limit must be between 1 and",
+		},
+		{
+			name: "timeout_sec above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+permissions:
+  timeout_sec: 7200
+tools:
+  - name: ping
+    command: ["echo", "ok"]
+`,
+			wantSub: "permissions.timeout_sec must be between 1 and",
 		},
 	}
 

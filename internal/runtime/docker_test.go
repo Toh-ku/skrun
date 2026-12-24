@@ -626,10 +626,15 @@ tools:
 		}
 	})
 
-	t.Run("execution timeout interrupts blocked stream", func(t *testing.T) {
+	t.Run("execution timeout interrupts blocked stream and evicts warm container", func(t *testing.T) {
 		fake := newFakeDockerClient()
+		calls := 0
 		fake.execHandler = func(rec fakeExecRecord) (string, string, int, time.Duration) {
-			return "slow", "", 0, 500 * time.Millisecond
+			calls++
+			if calls == 1 {
+				return "slow", "", 0, 500 * time.Millisecond
+			}
+			return "fast-ok", "", 0, 0
 		}
 		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
 		defer backend.Close()
@@ -647,6 +652,76 @@ tools:
 		})
 		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+		}
+		if backend.WarmPoolSize() != 0 {
+			t.Fatalf("expected timed-out warm container to be evicted, WarmPoolSize = %d", backend.WarmPoolSize())
+		}
+		fake.mu.Lock()
+		removedCount := len(fake.removedIDs)
+		fake.mu.Unlock()
+		if removedCount != 1 {
+			t.Fatalf("expected timed-out container to be stopped and removed, removedCount = %d", removedCount)
+		}
+
+		// Subsequent call creates a clean replacement container.
+		res, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "hang"})
+		if err != nil || res.Stdout != "fast-ok" {
+			t.Fatalf("expected clean recovery after timeout eviction: res=%+v err=%v", res, err)
+		}
+		if fake.createSeq != 2 {
+			t.Errorf("expected fresh container after timeout eviction, createSeq = %d, want 2", fake.createSeq)
+		}
+	})
+
+	t.Run("configurable tmpfs_mb, shm_mb, and pids_limit apply to HostConfig and fingerprint", func(t *testing.T) {
+		fake := newFakeDockerClient()
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		defer backend.Close()
+
+		skill, err := spec.Parse([]byte(`
+name: heavy-skill
+image: alpine:3.20
+permissions:
+  memory_mb: 2048
+  cpus: 2.0
+  tmpfs_mb: 1024
+  shm_mb: 512
+  pids_limit: 512
+  timeout_sec: 600
+tools:
+  - name: work
+    command: ["echo", "ok"]
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "work"}); err != nil {
+			t.Fatalf("Invoke failed: %v", err)
+		}
+
+		fake.mu.Lock()
+		ctr := fake.containers["ctr-1"]
+		fake.mu.Unlock()
+		if ctr == nil {
+			t.Fatal("expected ctr-1")
+		}
+		if ctr.hostCfg.Tmpfs["/tmp"] != "rw,noexec,nosuid,size=1024m" {
+			t.Errorf("Tmpfs[/tmp] = %q, want rw,noexec,nosuid,size=1024m", ctr.hostCfg.Tmpfs["/tmp"])
+		}
+		if ctr.hostCfg.ShmSize != 512*1024*1024 {
+			t.Errorf("ShmSize = %d, want %d", ctr.hostCfg.ShmSize, 512*1024*1024)
+		}
+		if ctr.hostCfg.Resources.PidsLimit == nil || *ctr.hostCfg.Resources.PidsLimit != 512 {
+			t.Errorf("PidsLimit = %v, want 512", ctr.hostCfg.Resources.PidsLimit)
+		}
+
+		// Changing ShmMB invalidates the warm-pool fingerprint and recreates the container.
+		skill.Permissions.ShmMB = 1024
+		if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "work"}); err != nil {
+			t.Fatalf("Invoke after ShmMB change failed: %v", err)
+		}
+		if fake.createSeq != 2 {
+			t.Errorf("expected container recreation on ShmMB change, createSeq = %d, want 2", fake.createSeq)
 		}
 	})
 }

@@ -22,7 +22,7 @@ const (
 	LabelSkillVersion = "skrun.version"
 
 	DefaultWarmPoolTTL = 5 * time.Minute
-	DefaultPidsLimit   = int64(256)
+	DefaultPidsLimit   = spec.DefaultPidsLimit
 	DefaultStopTimeout = 2 // seconds
 	DefaultTmpfsSpec   = "rw,noexec,nosuid,size=64m"
 
@@ -123,7 +123,22 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 	}
 	nanoCPUs := int64(math.Round(cpus * 1e9))
 
-	pidsLimit := DefaultPidsLimit
+	pidsLimit := skill.Permissions.PidsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = spec.DefaultPidsLimit
+	}
+
+	tmpfsMB := skill.Permissions.TmpfsMB
+	if tmpfsMB <= 0 {
+		tmpfsMB = spec.DefaultTmpfsMB
+	}
+	tmpfsSpec := fmt.Sprintf("rw,noexec,nosuid,size=%dm", tmpfsMB)
+
+	shmMB := skill.Permissions.ShmMB
+	if shmMB <= 0 {
+		shmMB = spec.DefaultShmMB
+	}
+	shmBytes := shmMB * 1024 * 1024
 
 	hostCfg := &container.HostConfig{
 		NetworkMode:    netMode,
@@ -132,8 +147,9 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 		Privileged:     false,
 		ReadonlyRootfs: true,
 		SecurityOpt:    []string{"no-new-privileges:true"},
+		ShmSize:        shmBytes,
 		Tmpfs: map[string]string{
-			"/tmp": DefaultTmpfsSpec,
+			"/tmp": tmpfsSpec,
 		},
 		Mounts: mounts,
 		Resources: container.Resources{
@@ -216,7 +232,7 @@ func computeSandboxFingerprint(skill *spec.SkillSpec, imageRef, workspaceHostDir
 	domains := append([]string(nil), skill.Permissions.AllowedDomains...)
 	sort.Strings(domains)
 	return fmt.Sprintf(
-		"img=%s|net=%s|dom=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f",
+		"img=%s|net=%s|dom=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f|tmpfs=%d|shm=%d|pids=%d",
 		imageRef,
 		skill.Permissions.Network,
 		strings.Join(domains, ","),
@@ -224,5 +240,8 @@ func computeSandboxFingerprint(skill *spec.SkillSpec, imageRef, workspaceHostDir
 		workspaceHostDir,
 		skill.Permissions.MemoryMB,
 		skill.Permissions.CPUs,
+		skill.Permissions.TmpfsMB,
+		skill.Permissions.ShmMB,
+		skill.Permissions.PidsLimit,
 	)
 }

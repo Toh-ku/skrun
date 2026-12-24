@@ -12,6 +12,7 @@ import (
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/secret"
+	"github.com/tohku/skrun/internal/spec"
 )
 
 // Tab identifies one of the four primary views defined in ADR-0013.
@@ -539,7 +540,20 @@ func (m Model) renderSkillsView() string {
 	if s.Description != "" {
 		detail.WriteString(fmt.Sprintf("Description: %s\n", truncateRunes(s.Description, maxInt(m.width-18, 30))))
 	}
-	detail.WriteString(fmt.Sprintf("Resources:   %d MB RAM, %.2g CPUs\n", s.Permissions.MemoryMB, s.Permissions.CPUs))
+	resLine := fmt.Sprintf("%d MB RAM, %.2g CPUs", s.Permissions.MemoryMB, s.Permissions.CPUs)
+	if s.Permissions.TmpfsMB > 0 && s.Permissions.TmpfsMB != spec.DefaultTmpfsMB {
+		resLine += fmt.Sprintf(", %d MB /tmp", s.Permissions.TmpfsMB)
+	}
+	if s.Permissions.ShmMB > 0 && s.Permissions.ShmMB != spec.DefaultShmMB {
+		resLine += fmt.Sprintf(", %d MB /dev/shm", s.Permissions.ShmMB)
+	}
+	if s.Permissions.PidsLimit > 0 && s.Permissions.PidsLimit != spec.DefaultPidsLimit {
+		resLine += fmt.Sprintf(", %d PIDs", s.Permissions.PidsLimit)
+	}
+	if s.Permissions.TimeoutSec > 0 && s.Permissions.TimeoutSec != spec.DefaultTimeoutSec {
+		resLine += fmt.Sprintf(", %ds timeout", s.Permissions.TimeoutSec)
+	}
+	detail.WriteString(fmt.Sprintf("Resources:   %s\n", resLine))
 	if len(s.Permissions.AllowedDomains) > 0 {
 		detail.WriteString(fmt.Sprintf("Domains:     %s\n", strings.Join(s.Permissions.AllowedDomains, ", ")))
 	}

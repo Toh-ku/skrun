@@ -33,8 +33,9 @@ type UnifiedServer struct {
 	secretStore       secret.Store
 	workspaceDir      string
 	workspaceExplicit bool
-	callTimeout       time.Duration
-	authToken         string
+	callTimeout         time.Duration
+	callTimeoutExplicit bool
+	authToken           string
 	version           string
 	errOut            io.Writer
 	getenv            func(string) (string, bool)
@@ -52,6 +53,7 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 	}
 
 	callTimeout := cfg.CallTimeout
+	callTimeoutExplicit := callTimeout > 0
 	if callTimeout <= 0 {
 		callTimeout = DefaultCallTimeout
 	}
@@ -74,9 +76,10 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 		auditLogger:       cfg.Audit,
 		secretStore:       cfg.Secrets,
 		workspaceDir:      strings.TrimSpace(cfg.WorkspaceDir),
-		workspaceExplicit: cfg.WorkspaceExplicit,
-		callTimeout:       callTimeout,
-		authToken:         cfg.AuthToken,
+		workspaceExplicit:   cfg.WorkspaceExplicit,
+		callTimeout:         callTimeout,
+		callTimeoutExplicit: callTimeoutExplicit,
+		authToken:           cfg.AuthToken,
 		version:           version,
 		errOut:            errOut,
 		getenv:            getenv,
@@ -354,7 +357,7 @@ func (g *UnifiedServer) invokeCommandTool(
 		Args:         argsMap,
 		WorkspaceDir: workspaceDir,
 		Secrets:      secrets,
-		Timeout:      g.callTimeout,
+		Timeout:      g.effectiveCallTimeout(skill),
 	})
 	if err != nil {
 		status := audit.StatusError
@@ -608,6 +611,17 @@ func extractTextSummary(content []mcp.Content) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func (g *UnifiedServer) effectiveCallTimeout(skill *spec.SkillSpec) time.Duration {
+	if skill != nil && skill.Permissions.TimeoutSec > 0 {
+		skillTimeout := time.Duration(skill.Permissions.TimeoutSec) * time.Second
+		if g.callTimeoutExplicit && g.callTimeout > 0 && g.callTimeout < skillTimeout {
+			return g.callTimeout
+		}
+		return skillTimeout
+	}
+	return g.callTimeout
 }
 
 func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {

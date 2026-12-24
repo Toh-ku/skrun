@@ -396,7 +396,7 @@ func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []regis
 		fmt.Fprintf(a.stdout, "  Network:   %s\n", s.Permissions.Network)
 	}
 	fmt.Fprintf(a.stdout, "  Workspace: %s\n", s.Permissions.Workspace)
-	fmt.Fprintf(a.stdout, "  Resources: %d MB RAM, %.2g CPUs\n", s.Permissions.MemoryMB, s.Permissions.CPUs)
+	fmt.Fprintf(a.stdout, "  Resources: %s\n", formatResourceSummary(s.Permissions))
 	if len(s.Permissions.Secrets) == 0 {
 		fmt.Fprintln(a.stdout, "  Secrets:   (none)")
 	} else {
@@ -421,6 +421,26 @@ func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []regis
 		}
 	}
 	fmt.Fprintln(a.stdout)
+}
+
+func formatResourceSummary(p spec.Permissions) string {
+	parts := []string{
+		fmt.Sprintf("%d MB RAM", p.MemoryMB),
+		fmt.Sprintf("%.2g CPUs", p.CPUs),
+	}
+	if p.TmpfsMB > 0 && p.TmpfsMB != spec.DefaultTmpfsMB {
+		parts = append(parts, fmt.Sprintf("%d MB /tmp", p.TmpfsMB))
+	}
+	if p.ShmMB > 0 && p.ShmMB != spec.DefaultShmMB {
+		parts = append(parts, fmt.Sprintf("%d MB /dev/shm", p.ShmMB))
+	}
+	if p.PidsLimit > 0 && p.PidsLimit != spec.DefaultPidsLimit {
+		parts = append(parts, fmt.Sprintf("%d PIDs", p.PidsLimit))
+	}
+	if p.TimeoutSec > 0 && p.TimeoutSec != spec.DefaultTimeoutSec {
+		parts = append(parts, fmt.Sprintf("%ds timeout", p.TimeoutSec))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (a *app) cmdList(ctx context.Context, args []string) int {
