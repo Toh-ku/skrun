@@ -19,8 +19,8 @@ func TestLocalTapRegistry_ExamplesMediaKit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if !slices.Contains(names, "media-kit") || !slices.Contains(names, "filesystem-mcp") {
-		t.Errorf("List() = %v, want to include media-kit and filesystem-mcp", names)
+	if !slices.Contains(names, "media-kit") {
+		t.Errorf("List() = %v, want to include media-kit", names)
 	}
 	if !slices.IsSorted(names) {
 		t.Errorf("List() = %v, want sorted order", names)
@@ -58,9 +58,8 @@ func TestLoadPackageFromDir_RequiresNonEmptyWorkflow(t *testing.T) {
 	manifest := `
 name: minimal
 image: alpine:3.20
-tools:
-  - name: ping
-    command: ["echo", "pong"]
+entrypoints:
+  - echo
 `
 	if err := os.WriteFile(filepath.Join(dir, ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
@@ -273,5 +272,301 @@ func TestDefaultDirectories(t *testing.T) {
 	wantSuffix := filepath.Join(".agents", "skills")
 	if !strings.HasSuffix(defaultAgents, wantSuffix) {
 		t.Errorf("DefaultAgentsSkillsDir() = %q, want suffix %q", defaultAgents, wantSuffix)
+	}
+}
+
+func TestManager_FullDocsSyncUpgradeCleanupAndExclusions(t *testing.T) {
+	ctx := context.Background()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsSkillsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	srcDir := filepath.Join(t.TempDir(), "motion-kit")
+
+	// Build a multi-doc skill package with allowed (references/, assets/) and disallowed (scripts/, bin/, Dockerfile) files.
+	writeTestFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeTestFile("skill.yaml", `
+name: motion-kit
+version: 1.0.0
+image: alpine:3.20
+entrypoints:
+  - om
+`)
+	writeTestFile("SKILL.md", "# Motion Kit\nRead references/director.md.\n")
+	writeTestFile("references/director.md", "# Director Guide\n")
+	writeTestFile("references/library/kinetic.md", "# Kinetic Grammar\n")
+	writeTestFile("assets/palette.txt", "#ff0000\n")
+	writeTestFile("scripts/host-helper.sh", "#!/bin/sh\necho never-sync\n")
+	writeTestFile("bin/om", "#!/bin/sh\necho never-sync\n")
+	writeTestFile("Dockerfile", "FROM alpine:3.20\n")
+
+	mgr, err := NewManager(
+		WithHomeDir(skrunHome),
+		WithAgentsSkillsDir(agentsSkillsDir),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	installed, err := mgr.InstallFromPath(ctx, srcDir, InstallOptions{})
+	if err != nil {
+		t.Fatalf("InstallFromPath failed: %v", err)
+	}
+	if len(installed.Package.Docs) != 3 {
+		t.Fatalf("len(Docs) = %d, want 3 (%+v)", len(installed.Package.Docs), installed.Package.Docs)
+	}
+
+	syncedRoot := filepath.Join(agentsSkillsDir, "motion-kit")
+	for _, wantRel := range []string{
+		"SKILL.md",
+		"references/director.md",
+		"references/library/kinetic.md",
+		"assets/palette.txt",
+	} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(wantRel))); err != nil {
+			t.Errorf("expected synced doc %q to exist: %v", wantRel, err)
+		}
+	}
+	// Non-whitelisted files must NEVER be synced to ~/.agents/skills.
+	for _, forbidden := range []string{"skill.yaml", "Dockerfile", "scripts/host-helper.sh", "bin/om"} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(forbidden))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("disallowed file %q must not be synced to client dir", forbidden)
+		}
+	}
+
+	// Verify local state store persists docs too (so GetInstalled / EnableClientSync work offline).
+	reloaded, err := mgr.GetInstalled(ctx, "motion-kit")
+	if err != nil {
+		t.Fatalf("GetInstalled failed: %v", err)
+	}
+	if len(reloaded.Package.Docs) != 3 {
+		t.Errorf("reloaded Docs len = %d, want 3", len(reloaded.Package.Docs))
+	}
+
+	// Place an extra user-authored file inside syncedRoot to verify upgrade/uninstall never deletes it.
+	userNote := filepath.Join(syncedRoot, "my-notes.md")
+	if err := os.WriteFile(userNote, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade: remove references/library/kinetic.md and add references/rhythm.md.
+	if err := os.Remove(filepath.Join(srcDir, "references", "library", "kinetic.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile("references/rhythm.md", "# Rhythm Guide\n")
+
+	if _, err := mgr.InstallFromPath(ctx, srcDir, InstallOptions{}); err != nil {
+		t.Fatalf("upgrade InstallFromPath failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "rhythm.md")); err != nil {
+		t.Errorf("expected new doc references/rhythm.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "library", "kinetic.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected stale doc references/library/kinetic.md to be removed on upgrade")
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "library")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected empty subdir references/library to be pruned on upgrade")
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Errorf("expected user note to survive upgrade: %v", err)
+	}
+
+	// Uninstall cleans all managed files and empty subdirs, preserving userNote.
+	if err := mgr.Uninstall(ctx, "motion-kit"); err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	for _, removed := range []string{"SKILL.md", "references/director.md", "references/rhythm.md", "assets/palette.txt", ".skrun-managed", "references", "assets"} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(removed))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %q to be cleaned on uninstall", removed)
+		}
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Errorf("expected user note to survive uninstall: %v", err)
+	}
+}
+
+func TestSyncer_LegacyManagedMarkerCompatibility(t *testing.T) {
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	skillDir := filepath.Join(agentsDir, "legacy-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, WorkflowFilename), []byte("# Old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy 2-line .skrun-managed marker without file= lines.
+	if err := os.WriteFile(filepath.Join(skillDir, managedMarkerFilename), []byte("managed-by=skrun\nskill=legacy-skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	syncer, err := NewAgentsClientSyncer(agentsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade succeeds without --force and adds references/.
+	if _, err := syncer.SyncSkill("legacy-skill", "# New\n", []SkillDocFile{
+		{RelPath: "references/guide.md", Content: []byte("# Guide\n")},
+	}, false); err != nil {
+		t.Fatalf("SyncSkill upgrade over legacy marker failed: %v", err)
+	}
+	if err := syncer.UnsyncSkill("legacy-skill"); err != nil {
+		t.Fatalf("UnsyncSkill failed: %v", err)
+	}
+	if _, err := os.Stat(skillDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected legacy-skill directory to be completely removed, err=%v", err)
+	}
+}
+
+func TestSyncer_RejectsInvalidDocPaths(t *testing.T) {
+	syncer, err := NewAgentsClientSyncer(filepath.Join(t.TempDir(), ".agents", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPaths := []string{
+		"../escape.md",
+		"references/../escape.md",
+		"scripts/run.sh",
+		"bin/om",
+		"/etc/passwd",
+		"references\\win.md",
+	}
+	for _, p := range badPaths {
+		if _, err := syncer.SyncSkill("demo", "# Demo\n", []SkillDocFile{{RelPath: p, Content: []byte("x")}}, true); err == nil {
+			t.Errorf("expected error for invalid doc path %q, got nil", p)
+		}
+	}
+}
+
+type stubRecordingSyncer struct {
+	id       ClientID
+	failNext bool
+	workflow string
+	docs     []SkillDocFile
+}
+
+func (s *stubRecordingSyncer) ID() ClientID        { return s.id }
+func (s *stubRecordingSyncer) DisplayName() string { return string(s.id) }
+func (s *stubRecordingSyncer) SkillsDir() string   { return "/stub" }
+func (s *stubRecordingSyncer) Detect() ClientStatus {
+	return ClientStatus{ID: s.id, DisplayName: string(s.id), SkillsDir: "/stub", Exists: true}
+}
+func (s *stubRecordingSyncer) SyncSkill(skillName, workflow string, docs []SkillDocFile, force bool) (string, error) {
+	if s.failNext {
+		s.failNext = false
+		return "", errors.New("simulated sync failure")
+	}
+	s.workflow = workflow
+	s.docs = append([]SkillDocFile(nil), docs...)
+	return "/stub/" + skillName + "/SKILL.md", nil
+}
+func (s *stubRecordingSyncer) UnsyncSkill(skillName string) error {
+	s.workflow = ""
+	s.docs = nil
+	return nil
+}
+
+func TestManager_UpgradeFailureRollsBackSyncersAndPreservesStore(t *testing.T) {
+	ctx := context.Background()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+
+	realSyncer, err := NewAgentsClientSyncer(agentsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSyncer := &stubRecordingSyncer{id: ClientID("stub")}
+
+	mgr, err := NewManager(
+		WithHomeDir(skrunHome),
+		WithSyncers(realSyncer, secondSyncer),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
+	basePkg, err := LoadPackageFromDir(mediaKitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Pkg := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit v1\n",
+		Docs:     []SkillDocFile{{RelPath: "references/v1.md", Content: []byte("v1-doc")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr.Install(ctx, v1Pkg, InstallOptions{}); err != nil {
+		t.Fatalf("v1 install failed: %v", err)
+	}
+
+	// Case 1: second syncer fails during upgrade -> first syncer rolls back to v1 and store keeps v1.
+	secondSyncer.failNext = true
+	v2Pkg := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit v2\n",
+		Docs:     []SkillDocFile{{RelPath: "references/v2.md", Content: []byte("v2-doc")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr.Install(ctx, v2Pkg, InstallOptions{}); err == nil {
+		t.Fatal("expected upgrade error when second syncer fails, got nil")
+	}
+
+	syncedWF, err := os.ReadFile(filepath.Join(agentsDir, "media-kit", WorkflowFilename))
+	if err != nil {
+		t.Fatalf("read synced SKILL.md after rollback: %v", err)
+	}
+	if string(syncedWF) != "# Media Kit v1\n" {
+		t.Errorf("synced SKILL.md = %q, want v1 rolled back", string(syncedWF))
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit", "references", "v1.md")); err != nil {
+		t.Errorf("expected references/v1.md restored after rollback: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit", "references", "v2.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected references/v2.md cleaned up after rollback")
+	}
+
+	// Case 2: persistence fails during staging (invalid doc path bypassing a lenient syncer) ->
+	// both syncer and local store stay on v1.
+	lenientSyncer := &stubRecordingSyncer{id: ClientID("lenient")}
+	mgr2, err := NewManager(
+		WithHomeDir(filepath.Join(t.TempDir(), ".skrun")),
+		WithSyncers(lenientSyncer),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr2.Install(ctx, v1Pkg, InstallOptions{}); err != nil {
+		t.Fatalf("v1 install on mgr2 failed: %v", err)
+	}
+	badUpgrade := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit broken\n",
+		Docs:     []SkillDocFile{{RelPath: "../escape.md", Content: []byte("evil")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr2.Install(ctx, badUpgrade, InstallOptions{}); err == nil {
+		t.Fatal("expected staging failure for invalid doc path, got nil")
+	}
+	if lenientSyncer.workflow != "# Media Kit v1\n" {
+		t.Errorf("lenientSyncer workflow = %q, want rolled back v1", lenientSyncer.workflow)
+	}
+	stored, err := mgr2.GetInstalled(ctx, "media-kit")
+	if err != nil {
+		t.Fatalf("GetInstalled after failed upgrade: %v", err)
+	}
+	if stored.Package.Workflow != "# Media Kit v1\n" {
+		t.Errorf("stored workflow = %q, want intact v1", stored.Package.Workflow)
 	}
 }

@@ -1,7 +1,6 @@
 package spec
 
 import (
-	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -18,127 +17,49 @@ func TestLoadFile_MediaKitExample(t *testing.T) {
 	if s.Name != "media-kit" {
 		t.Errorf("Name = %q, want %q", s.Name, "media-kit")
 	}
-	if s.Mode != ModeCommand {
-		t.Errorf("Mode = %q, want %q", s.Mode, ModeCommand)
-	}
 	if s.Permissions.Network != NetworkNone {
 		t.Errorf("Permissions.Network = %q, want %q", s.Permissions.Network, NetworkNone)
 	}
 	if s.Permissions.Workspace != WorkspaceReadWrite {
 		t.Errorf("Permissions.Workspace = %q, want %q", s.Permissions.Workspace, WorkspaceReadWrite)
 	}
-	if len(s.Tools) != 2 {
-		t.Fatalf("len(Tools) = %d, want 2", len(s.Tools))
+	wantEntrypoints := []string{"ffprobe", "ffmpeg"}
+	if !reflect.DeepEqual(s.Entrypoints, wantEntrypoints) {
+		t.Fatalf("Entrypoints = %#v, want %#v", s.Entrypoints, wantEntrypoints)
 	}
 
-	t.Run("probe_video normalizes Windows path to POSIX container argv", func(t *testing.T) {
-		inv, err := s.ResolveInvocation("probe_video", map[string]any{
-			"input": `clips\intro.mp4`,
-		})
+	t.Run("BuildExecArgv allows whitelisted entrypoint", func(t *testing.T) {
+		argv, err := s.BuildExecArgv("ffprobe", []string{"-v", "quiet", "clips/intro.mp4"})
 		if err != nil {
-			t.Fatalf("ResolveInvocation failed: %v", err)
+			t.Fatalf("BuildExecArgv failed: %v", err)
 		}
-
-		wantCmd := []string{
-			"ffprobe", "-v", "quiet", "-print_format", "json",
-			"-show_format", "-show_streams", "/workspace/clips/intro.mp4",
-		}
-		if !reflect.DeepEqual(inv.Command, wantCmd) {
-			t.Errorf("Command = %#v, want %#v", inv.Command, wantCmd)
-		}
-
-		wantFiles := []FileArg{
-			{Name: "input", RelPath: "clips/intro.mp4", Access: WorkspaceReadOnly},
-		}
-		if !reflect.DeepEqual(inv.Files, wantFiles) {
-			t.Errorf("Files = %#v, want %#v", inv.Files, wantFiles)
+		want := []string{"ffprobe", "-v", "quiet", "clips/intro.mp4"}
+		if !reflect.DeepEqual(argv, want) {
+			t.Errorf("argv = %#v, want %#v", argv, want)
 		}
 	})
 
-	t.Run("to_gif applies default duration and extracts ro/rw file args", func(t *testing.T) {
-		inv, err := s.ResolveInvocation("to_gif", map[string]any{
-			"input":  "./raw/demo.mp4",
-			"output": "out/demo.gif",
-		})
-		if err != nil {
-			t.Fatalf("ResolveInvocation failed: %v", err)
+	t.Run("BuildExecArgv rejects undeclared entrypoint and NUL byte", func(t *testing.T) {
+		if _, err := s.BuildExecArgv("sh", []string{"-c", "id"}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Errorf("expected undeclared entrypoint error, got: %v", err)
 		}
-
-		wantCmd := []string{
-			"ffmpeg", "-y", "-t", "10",
-			"-i", "/workspace/raw/demo.mp4",
-			"-vf", "fps=12,scale=800:-1:flags=lanczos",
-			"/workspace/out/demo.gif",
-		}
-		if !reflect.DeepEqual(inv.Command, wantCmd) {
-			t.Errorf("Command = %#v, want %#v", inv.Command, wantCmd)
-		}
-
-		wantFiles := []FileArg{
-			{Name: "input", RelPath: "raw/demo.mp4", Access: WorkspaceReadOnly},
-			{Name: "output", RelPath: "out/demo.gif", Access: WorkspaceReadWrite},
-		}
-		if !reflect.DeepEqual(inv.Files, wantFiles) {
-			t.Errorf("Files = %#v, want %#v", inv.Files, wantFiles)
-		}
-	})
-
-	t.Run("to_gif accepts JSON float64 integer and CLI string coercion", func(t *testing.T) {
-		tool, ok := s.FindTool("to_gif")
-		if !ok {
-			t.Fatal("expected tool to_gif")
-		}
-
-		coerced, err := tool.CoerceCLIArgs(map[string]string{
-			"input":    "demo.mp4",
-			"output":   "demo.gif",
-			"duration": "25",
-		})
-		if err != nil {
-			t.Fatalf("CoerceCLIArgs failed: %v", err)
-		}
-		cmd, err := tool.RenderCommand(coerced)
-		if err != nil {
-			t.Fatalf("RenderCommand failed: %v", err)
-		}
-		if cmd[3] != "25" {
-			t.Errorf("duration argv[3] = %q, want %q", cmd[3], "25")
-		}
-
-		// Simulate JSON-RPC unmarshaling where numbers decode as float64.
-		cmdJSON, err := tool.RenderCommand(map[string]any{
-			"input":    "demo.mp4",
-			"output":   "demo.gif",
-			"duration": float64(15),
-		})
-		if err != nil {
-			t.Fatalf("RenderCommand with float64 failed: %v", err)
-		}
-		if cmdJSON[3] != "15" {
-			t.Errorf("duration argv[3] = %q, want %q", cmdJSON[3], "15")
+		if _, err := s.BuildExecArgv("ffmpeg", []string{"bad\x00arg"}); err == nil || !strings.Contains(err.Error(), "NUL byte") {
+			t.Errorf("expected NUL byte error, got: %v", err)
 		}
 	})
 }
 
-func TestParse_SecureDefaultsAndMCPMode(t *testing.T) {
+func TestParse_SecureDefaults(t *testing.T) {
 	t.Run("fills least-privilege defaults when omitted", func(t *testing.T) {
 		raw := `
 name: minimal-echo
 image: alpine:3.20
-tools:
-  - name: say
-    inputs:
-      msg:
-        type: string
-        required: true
-    command: ["echo", "{{.msg}}"]
+entrypoints:
+  - echo
 `
 		s, err := Parse([]byte(raw))
 		if err != nil {
 			t.Fatalf("Parse failed: %v", err)
-		}
-		if s.Mode != ModeCommand {
-			t.Errorf("Mode = %q, want %q", s.Mode, ModeCommand)
 		}
 		if s.Permissions.Network != NetworkNone {
 			t.Errorf("Network = %q, want %q", s.Permissions.Network, NetworkNone)
@@ -152,52 +73,67 @@ tools:
 		if s.Permissions.CPUs != DefaultCPUs {
 			t.Errorf("CPUs = %v, want %v", s.Permissions.CPUs, DefaultCPUs)
 		}
+		if s.Permissions.TmpfsMB != DefaultTmpfsMB {
+			t.Errorf("TmpfsMB = %d, want %d", s.Permissions.TmpfsMB, DefaultTmpfsMB)
+		}
+		if s.Permissions.ShmMB != DefaultShmMB {
+			t.Errorf("ShmMB = %d, want %d", s.Permissions.ShmMB, DefaultShmMB)
+		}
+		if s.Permissions.PidsLimit != DefaultPidsLimit {
+			t.Errorf("PidsLimit = %d, want %d", s.Permissions.PidsLimit, DefaultPidsLimit)
+		}
+		if s.Permissions.TimeoutSec != DefaultTimeoutSec {
+			t.Errorf("TimeoutSec = %d, want %d", s.Permissions.TimeoutSec, DefaultTimeoutSec)
+		}
 	})
 
-	t.Run("allows mcp-stdio skill without static tools list", func(t *testing.T) {
+	t.Run("accepts entrypoint filenames containing double dots without path traversal", func(t *testing.T) {
 		raw := `
-name: github-mcp
-image: ghcr.io/github/github-mcp-server:latest
+name: dot-tool
+image: alpine:3.20
+entrypoints:
+  - tool..v2
+  - /usr/local/bin/my..tool
+`
+		s, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed for benign '..' in filename: %v", err)
+		}
+		if len(s.Entrypoints) != 2 {
+			t.Fatalf("Entrypoints = %v, want 2", s.Entrypoints)
+		}
+	})
+
+	t.Run("accepts custom sandbox resource limits within ADR-0018 caps", func(t *testing.T) {
+		raw := `
+name: heavy-renderer
+image: ghcr.io/example/renderer:1.0
 digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-mode: mcp-stdio
+entrypoints:
+  - om
+  - ffmpeg
 permissions:
   network: allowlist
   allowed_domains:
     - api.github.com
     - "*.githubusercontent.com"
+  workspace: rw
   secrets:
-    - GITHUB_PERSONAL_ACCESS_TOKEN
+    - GITHUB_TOKEN
+  memory_mb: 3072
+  cpus: 2.0
+  tmpfs_mb: 1024
+  shm_mb: 512
+  pids_limit: 512
+  timeout_sec: 600
 `
 		s, err := Parse([]byte(raw))
 		if err != nil {
-			t.Fatalf("Parse mcp-stdio failed: %v", err)
+			t.Fatalf("Parse failed: %v", err)
 		}
-		if s.Mode != ModeMCPStdio {
-			t.Errorf("Mode = %q, want %q", s.Mode, ModeMCPStdio)
-		}
-	})
-
-	t.Run("allows mcp-stdio skill with optional top-level command override", func(t *testing.T) {
-		raw := `
-name: fs-mcp
-image: node:22-alpine
-mode: mcp-stdio
-command:
-  - npx
-  - -y
-  - "@modelcontextprotocol/server-filesystem"
-  - /workspace
-permissions:
-  network: none
-  workspace: ro
-`
-		s, err := Parse([]byte(raw))
-		if err != nil {
-			t.Fatalf("Parse mcp-stdio with command failed: %v", err)
-		}
-		want := []string{"npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"}
-		if !reflect.DeepEqual(s.Command, want) {
-			t.Errorf("Command = %#v, want %#v", s.Command, want)
+		if s.Permissions.MemoryMB != 3072 || s.Permissions.TmpfsMB != 1024 ||
+			s.Permissions.ShmMB != 512 || s.Permissions.PidsLimit != 512 || s.Permissions.TimeoutSec != 600 {
+			t.Errorf("unexpected custom permissions: %+v", s.Permissions)
 		}
 	})
 }
@@ -214,25 +150,42 @@ func TestParse_ValidationErrors(t *testing.T) {
 			wantSub: "empty",
 		},
 		{
-			name: "unknown yaml field rejected",
+			name: "unknown top-level field rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-unknown_field: true
-tools:
-  - name: t
-    command: ["echo"]
+unknown_flag: true
+entrypoints: ["echo"]
 `,
-			wantSub: "field unknown_field not found",
+			wantSub: "not found",
 		},
 		{
-			name: "multiple yaml documents rejected",
+			name: "legacy mode field rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+mode: mcp-stdio
+entrypoints: ["echo"]
+`,
+			wantSub: "field mode not found",
+		},
+		{
+			name: "legacy tools field rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
 tools:
-  - name: t
-    command: ["echo"]
+  - name: say
+    command: ["echo", "hi"]
+`,
+			wantSub: "field tools not found",
+		},
+		{
+			name: "trailing second yaml document rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+entrypoints: ["echo"]
 ---
 name: second
 `,
@@ -241,185 +194,203 @@ name: second
 		{
 			name: "double underscore in skill name rejected",
 			yaml: `
-name: bad__name
+name: bad__skill
 image: alpine:3.20
-tools:
-  - name: t
-    command: ["echo"]
+entrypoints: ["echo"]
 `,
 			wantSub: "double underscores",
 		},
 		{
-			name: "double underscore in tool name rejected",
+			name: "missing entrypoints rejected",
 			yaml: `
-name: demo
+name: empty-ep
 image: alpine:3.20
-tools:
-  - name: bad__tool
-    command: ["echo"]
 `,
-			wantSub: "double underscores",
+			wantSub: "at least one entrypoint",
 		},
 		{
-			name: "duplicate tool name rejected",
+			name: "duplicate entrypoint rejected",
 			yaml: `
-name: demo
+name: dup-ep
 image: alpine:3.20
-tools:
-  - name: ping
-    command: ["echo", "1"]
-  - name: ping
-    command: ["echo", "2"]
+entrypoints: ["yq", "yq"]
 `,
-			wantSub: "duplicate tool name",
+			wantSub: "duplicate entrypoint",
 		},
 		{
-			name: "invalid digest rejected",
+			name: "raw shell entrypoint sh rejected",
 			yaml: `
-name: demo
+name: shell-ep
+image: alpine:3.20
+entrypoints: ["/bin/sh"]
+`,
+			wantSub: "raw shell binaries cannot be declared",
+		},
+		{
+			name: "raw shell entrypoint bash rejected",
+			yaml: `
+name: bash-ep
+image: alpine:3.20
+entrypoints: ["bash"]
+`,
+			wantSub: "raw shell binaries cannot be declared",
+		},
+		{
+			name: "raw shell entrypoint pwsh.exe rejected",
+			yaml: `
+name: pwsh-ep
+image: alpine:3.20
+entrypoints: ["pwsh.exe"]
+`,
+			wantSub: "raw shell binaries cannot be declared",
+		},
+		{
+			name: "entrypoint with path traversal rejected",
+			yaml: `
+name: trav-ep
+image: alpine:3.20
+entrypoints: ["../bin/tool"]
+`,
+			wantSub: "path traversal",
+		},
+		{
+			name: "entrypoint with inner path traversal segment rejected",
+			yaml: `
+name: inner-trav-ep
+image: alpine:3.20
+entrypoints: ["/usr/../bin/tool"]
+`,
+			wantSub: "path traversal",
+		},
+		{
+			name: "entrypoint with whitespace rejected",
+			yaml: `
+name: space-ep
+image: alpine:3.20
+entrypoints: ["echo hi"]
+`,
+			wantSub: "whitespace",
+		},
+		{
+			name: "invalid digest format rejected",
+			yaml: `
+name: bad-digest
 image: alpine:3.20
 digest: md5:1234
-tools:
-  - name: t
-    command: ["echo"]
+entrypoints: ["echo"]
 `,
 			wantSub: "invalid image digest",
 		},
 		{
 			name: "allowlist without domains rejected",
 			yaml: `
-name: demo
+name: net-bad
 image: alpine:3.20
+entrypoints: ["curl"]
 permissions:
   network: allowlist
-tools:
-  - name: t
-    command: ["echo"]
 `,
 			wantSub: "allowed_domains must not be empty",
 		},
 		{
-			name: "allowed_domains with network none rejected",
+			name: "domains with network none rejected",
 			yaml: `
-name: demo
+name: net-mismatch
 image: alpine:3.20
+entrypoints: ["curl"]
 permissions:
   network: none
-  allowed_domains: ["example.com"]
-tools:
-  - name: t
-    command: ["echo"]
+  allowed_domains: ["api.github.com"]
 `,
 			wantSub: "only valid when network mode is \"allowlist\"",
 		},
 		{
-			name: "file input when workspace is none rejected",
+			name: "invalid secret env var name rejected",
 			yaml: `
-name: demo
+name: sec-bad
 image: alpine:3.20
+entrypoints: ["curl"]
 permissions:
-  workspace: none
-tools:
-  - name: read
-    inputs:
-      src:
-        type: file
-    command: ["cat", "/workspace/{{.src}}"]
+  secrets: ["lowercase_key"]
 `,
-			wantSub: "permissions.workspace is \"none\"",
+			wantSub: "invalid secret name",
 		},
 		{
-			name: "rw file input when workspace is ro rejected",
+			name: "cpus negative rejected with clear range message",
 			yaml: `
 name: demo
 image: alpine:3.20
+entrypoints: ["echo"]
 permissions:
-  workspace: ro
-tools:
-  - name: write
-    inputs:
-      dst:
-        type: file
-        access: rw
-    command: ["touch", "/workspace/{{.dst}}"]
+  cpus: -1
 `,
-			wantSub: "exceeding skill permissions.workspace \"ro\"",
+			wantSub: "permissions.cpus must be > 0 and <= 16",
 		},
 		{
-			name: "shell -c with template interpolation rejected",
+			name: "cpus above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-tools:
-  - name: unsafe
-    inputs:
-      cmd:
-        type: string
-    command: ["sh", "-c", "echo {{.cmd}}"]
+entrypoints: ["echo"]
+permissions:
+  cpus: 32
 `,
-			wantSub: "shell '-c' command string is forbidden",
+			wantSub: "permissions.cpus must be > 0 and <= 16",
 		},
 		{
-			name: "undeclared template variable caught at load time",
+			name: "memory_mb above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-tools:
-  - name: typo
-    inputs:
-      msg:
-        type: string
-    command: ["echo", "{{.mgs}}"]
+entrypoints: ["echo"]
+permissions:
+  memory_mb: 32768
 `,
-			wantSub: "invalid command template",
+			wantSub: "permissions.memory_mb must be between 1 and",
 		},
 		{
-			name: "default value type mismatch caught at load time",
+			name: "tmpfs_mb above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-tools:
-  - name: baddefault
-    inputs:
-      count:
-        type: integer
-        default: "not-a-number"
-    command: ["echo", "{{.count}}"]
+entrypoints: ["echo"]
+permissions:
+  tmpfs_mb: 8192
 `,
-			wantSub: "invalid default value",
+			wantSub: "permissions.tmpfs_mb must be between 1 and",
 		},
 		{
-			name: "top-level command rejected in command mode",
+			name: "shm_mb above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-mode: command
-command: ["echo", "hi"]
-tools:
-  - name: say
-    command: ["echo", "hi"]
+entrypoints: ["echo"]
+permissions:
+  shm_mb: 4096
 `,
-			wantSub: "top-level command is only valid when mode is \"mcp-stdio\"",
+			wantSub: "permissions.shm_mb must be between 1 and",
 		},
 		{
-			name: "mcp-stdio empty executable rejected",
+			name: "pids_limit above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-mode: mcp-stdio
-command: ["   ", "--flag"]
+entrypoints: ["echo"]
+permissions:
+  pids_limit: 4096
 `,
-			wantSub: "argv[0]) must not be empty",
+			wantSub: "permissions.pids_limit must be between 1 and",
 		},
 		{
-			name: "mcp-stdio unsafe shell template rejected",
+			name: "timeout_sec above ADR-0018 cap rejected",
 			yaml: `
 name: demo
 image: alpine:3.20
-mode: mcp-stdio
-command: ["sh", "-c", "run {{.arg}}"]
+entrypoints: ["echo"]
+permissions:
+  timeout_sec: 7200
 `,
-			wantSub: "shell '-c' command string is forbidden",
+			wantSub: "permissions.timeout_sec must be between 1 and",
 		},
 	}
 
@@ -434,94 +405,4 @@ command: ["sh", "-c", "run {{.arg}}"]
 			}
 		})
 	}
-}
-
-func TestResolve_ArgumentSecurityAndTypes(t *testing.T) {
-	raw := `
-name: sec-check
-image: alpine:3.20
-permissions:
-  workspace: rw
-tools:
-  - name: run
-    inputs:
-      target:
-        type: file
-        required: true
-      label:
-        type: string
-        default: "safe"
-      retries:
-        type: integer
-        default: 3
-      verbose:
-        type: boolean
-        default: false
-    command:
-      - mytool
-      - --file=/workspace/{{.target}}
-      - --label={{.label}}
-      - --retries={{.retries}}
-      - --verbose={{.verbose}}
-`
-	s, err := Parse([]byte(raw))
-	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
-	}
-	tool, _ := s.FindTool("run")
-
-	t.Run("shell metacharacters remain isolated in a single argv element", func(t *testing.T) {
-		payload := "; rm -rf / && $(whoami) `id`"
-		cmd, err := tool.RenderCommand(map[string]any{
-			"target":  "docs/report.pdf",
-			"label":   payload,
-			"retries": json.Number("5"),
-			"verbose": true,
-		})
-		if err != nil {
-			t.Fatalf("RenderCommand failed: %v", err)
-		}
-		if len(cmd) != 5 {
-			t.Fatalf("len(cmd) = %d, want 5", len(cmd))
-		}
-		if cmd[2] != "--label="+payload {
-			t.Errorf("cmd[2] = %q, want exact literal %q", cmd[2], "--label="+payload)
-		}
-		if cmd[3] != "--retries=5" || cmd[4] != "--verbose=true" {
-			t.Errorf("unexpected rendered flags: %#v", cmd)
-		}
-	})
-
-	t.Run("rejects path traversal and absolute file inputs", func(t *testing.T) {
-		badPaths := []string{
-			"",
-			"   ",
-			".",
-			"..",
-			"../etc/passwd",
-			"sub/../../secret.env",
-			"/etc/passwd",
-			`\Windows\System32`,
-			`C:\Users\hu\.ssh\id_rsa`,
-			"line1\nline2",
-			"null\x00byte",
-		}
-		for _, p := range badPaths {
-			if _, err := tool.Resolve(map[string]any{"target": p}); err == nil {
-				t.Errorf("expected error for unsafe file path %q, got nil", p)
-			}
-		}
-	})
-
-	t.Run("rejects missing required, unknown param, and non-integral float", func(t *testing.T) {
-		if _, err := tool.Resolve(nil); err == nil {
-			t.Error("expected missing required error, got nil")
-		}
-		if _, err := tool.Resolve(map[string]any{"target": "a.txt", "extra": 1}); err == nil {
-			t.Error("expected unknown parameter error, got nil")
-		}
-		if _, err := tool.Resolve(map[string]any{"target": "a.txt", "retries": 2.5}); err == nil {
-			t.Error("expected non-integral float error, got nil")
-		}
-	})
 }

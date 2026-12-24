@@ -45,7 +45,7 @@ func writeSampleTapSkill(t *testing.T, rootDir, skillName, desc string) {
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest := "name: " + skillName + "\nversion: 1.0.0\ndescription: " + desc + "\nimage: alpine:3.20\ntools:\n  - name: ping\n    command: [\"echo\", \"ok\"]\n"
+	manifest := "name: " + skillName + "\nversion: 1.0.0\ndescription: " + desc + "\nimage: alpine:3.20\nentrypoints:\n  - echo\n"
 	if err := os.WriteFile(filepath.Join(skillDir, ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}

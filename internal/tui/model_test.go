@@ -164,14 +164,13 @@ func TestTUI_FourViewsInteractionsAndZeroPlaintextSecrets(t *testing.T) {
 						Version:     "1.0.0",
 						Description: "FFmpeg toolkit",
 						Image:       "jrottenberg/ffmpeg:6-alpine",
-						Mode:        spec.ModeCommand,
+						Entrypoints: []string{"ffprobe", "ffmpeg"},
 						Permissions: spec.Permissions{
 							Network:   spec.NetworkNone,
 							Workspace: spec.WorkspaceReadWrite,
 							MemoryMB:  512,
 							CPUs:      2.0,
 						},
-						Tools: []spec.ToolSpec{{Name: "probe_video"}},
 					},
 					Workflow: "# Media Kit Workflow\nAlways probe first.",
 				},
@@ -228,7 +227,6 @@ func TestTUI_FourViewsInteractionsAndZeroPlaintextSecrets(t *testing.T) {
 			{
 				ID:        "ctr123456789",
 				SkillName: "media-kit",
-				Mode:      spec.ModeCommand,
 				Image:     "jrottenberg/ffmpeg:6-alpine",
 				State:     "exited",
 			},

@@ -500,8 +500,8 @@ func (m Model) renderSkillsView() string {
 		return m.styles.muted.Render("No skills installed. Run `skrun install ./examples/media-kit` to add one.")
 	}
 
-	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-18s %-8s %-10s %-10s %-10s %s",
-		"NAME", "VERSION", "MODE", "NETWORK", "WORKSPACE", "TOOLS")))
+	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-18s %-8s %-10s %-10s %s",
+		"NAME", "VERSION", "NETWORK", "WORKSPACE", "ENTRYPOINTS")))
 	b.WriteString("\n")
 
 	for i, item := range m.skills {
@@ -510,22 +510,18 @@ func (m Model) renderSkillsView() string {
 		if ver == "" {
 			ver = "-"
 		}
-		toolsCol := fmt.Sprintf("%d", len(s.Tools))
-		if s.Mode == spec.ModeMCPStdio && len(s.Tools) == 0 {
-			toolsCol = "dynamic"
-		}
+		epCol := strings.Join(s.Entrypoints, ", ")
 		prefix := "  "
 		if i == m.skillCursor {
 			prefix = "> "
 		}
-		line := fmt.Sprintf("%s%-18s %-8s %-10s %-10s %-10s %s",
+		line := fmt.Sprintf("%s%-18s %-8s %-10s %-10s %s",
 			prefix,
 			truncateRunes(s.Name, 18),
 			truncateRunes(ver, 8),
-			truncateRunes(s.Mode, 10),
 			truncateRunes(string(s.Permissions.Network), 10),
 			truncateRunes(string(s.Permissions.Workspace), 10),
-			toolsCol,
+			epCol,
 		)
 		line = truncateRunes(line, maxInt(m.width-2, 40))
 		if i == m.skillCursor {
@@ -541,10 +537,24 @@ func (m Model) renderSkillsView() string {
 	var detail strings.Builder
 	detail.WriteString(m.styles.detailTitle.Render("Skill Details: "+s.Name) + "\n")
 	detail.WriteString(fmt.Sprintf("Image:       %s\n", s.Image))
+	detail.WriteString(fmt.Sprintf("Entrypoints: %s\n", strings.Join(s.Entrypoints, ", ")))
 	if s.Description != "" {
 		detail.WriteString(fmt.Sprintf("Description: %s\n", truncateRunes(s.Description, maxInt(m.width-18, 30))))
 	}
-	detail.WriteString(fmt.Sprintf("Resources:   %d MB RAM, %.2g CPUs\n", s.Permissions.MemoryMB, s.Permissions.CPUs))
+	resLine := fmt.Sprintf("%d MB RAM, %.2g CPUs", s.Permissions.MemoryMB, s.Permissions.CPUs)
+	if s.Permissions.TmpfsMB > 0 && s.Permissions.TmpfsMB != spec.DefaultTmpfsMB {
+		resLine += fmt.Sprintf(", %d MB /tmp", s.Permissions.TmpfsMB)
+	}
+	if s.Permissions.ShmMB > 0 && s.Permissions.ShmMB != spec.DefaultShmMB {
+		resLine += fmt.Sprintf(", %d MB /dev/shm", s.Permissions.ShmMB)
+	}
+	if s.Permissions.PidsLimit > 0 && s.Permissions.PidsLimit != spec.DefaultPidsLimit {
+		resLine += fmt.Sprintf(", %d PIDs", s.Permissions.PidsLimit)
+	}
+	if s.Permissions.TimeoutSec > 0 && s.Permissions.TimeoutSec != spec.DefaultTimeoutSec {
+		resLine += fmt.Sprintf(", %ds timeout", s.Permissions.TimeoutSec)
+	}
+	detail.WriteString(fmt.Sprintf("Resources:   %s\n", resLine))
 	if len(s.Permissions.AllowedDomains) > 0 {
 		detail.WriteString(fmt.Sprintf("Domains:     %s\n", strings.Join(s.Permissions.AllowedDomains, ", ")))
 	}
@@ -703,8 +713,8 @@ func (m Model) renderRuntimeView() string {
 		return b.String()
 	}
 
-	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-13s %-16s %-10s %-10s %s",
-		"CONTAINER_ID", "SKILL", "MODE", "STATE", "IMAGE")))
+	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-13s %-16s %-10s %s",
+		"CONTAINER_ID", "SKILL", "STATE", "IMAGE")))
 	b.WriteString("\n")
 
 	for i, c := range m.containers {
@@ -716,17 +726,12 @@ func (m Model) renderRuntimeView() string {
 		if skillLabel == "" {
 			skillLabel = "-"
 		}
-		modeLabel := c.Mode
-		if modeLabel == "" {
-			modeLabel = "-"
-		}
-		line := fmt.Sprintf("%s%-13s %-16s %-10s %-10s %s",
+		line := fmt.Sprintf("%s%-13s %-16s %-10s %s",
 			prefix,
 			truncateRunes(c.ID, 12),
 			truncateRunes(skillLabel, 16),
-			truncateRunes(modeLabel, 10),
 			truncateRunes(c.State, 10),
-			truncateRunes(c.Image, maxInt(m.width-58, 16)),
+			truncateRunes(c.Image, maxInt(m.width-48, 16)),
 		)
 		if i == m.runtimeCursor {
 			b.WriteString(m.styles.rowSelected.Render(line))

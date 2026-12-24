@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +32,6 @@ type dockerClient interface {
 	ImageInspectWithRaw(ctx context.Context, imageID string) (types.ImageInspect, []byte, error)
 	ImagePull(ctx context.Context, refStr string, options image.PullOptions) (io.ReadCloser, error)
 	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
-	ContainerAttach(ctx context.Context, containerID string, options container.AttachOptions) (types.HijackedResponse, error)
 	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
 	ContainerInspect(ctx context.Context, containerID string) (types.ContainerJSON, error)
 	ContainerExecCreate(ctx context.Context, containerID string, options container.ExecOptions) (types.IDResponse, error)
@@ -108,10 +108,9 @@ type DockerBackend struct {
 
 	cleanupOnce sync.Once
 
-	mu            sync.Mutex
-	closed        bool
-	pool          map[string]*poolEntry
-	stdioSessions map[*dockerStdioSession]struct{}
+	mu     sync.Mutex
+	closed bool
+	pool   map[string]*poolEntry
 }
 
 // NewDockerBackend creates a DockerBackend connected to the local container engine socket
@@ -141,7 +140,6 @@ func newDockerBackendWithClient(cli dockerClient, opts ...DockerOption) *DockerB
 		egressListenAddr:  DefaultProxyListenAddr,
 		egressGatewayHost: DefaultProxyGatewayHost,
 		pool:              make(map[string]*poolEntry),
-		stdioSessions:     make(map[*dockerStdioSession]struct{}),
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -213,7 +211,6 @@ func (b *DockerBackend) ListManagedContainers(ctx context.Context) ([]ManagedCon
 		out = append(out, ManagedContainer{
 			ID:        shortID,
 			SkillName: c.Labels[LabelSkillName],
-			Mode:      c.Labels[LabelSkillMode],
 			Image:     c.Image,
 			State:     c.State,
 			Status:    c.Status,
@@ -259,9 +256,9 @@ func (b *DockerBackend) PurgeManagedContainers(ctx context.Context, includeRunni
 	return removed, firstErr
 }
 
-// Invoke executes a skill tool inside a least-privilege sandboxed container,
-// reusing warm-pool instances across consecutive calls.
-func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req InvokeRequest) (*InvokeResult, error) {
+// Exec executes a whitelisted skill entrypoint with raw argv inside a least-privilege
+// sandboxed container, reusing warm-pool instances across consecutive calls (ADR-0016, ADR-0018).
+func (b *DockerBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req ExecRequest) (*ExecResult, error) {
 	if err := b.checkOpen(); err != nil {
 		return nil, err
 	}
@@ -271,33 +268,33 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 	if err := skill.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid skill spec: %w", err)
 	}
-	if skill.Mode != spec.ModeCommand {
-		return nil, fmt.Errorf("DockerBackend.Invoke supports %q mode skills (got %q)", spec.ModeCommand, skill.Mode)
-	}
 
-	resolved, err := skill.ResolveInvocation(req.ToolName, req.Args)
+	argv, err := skill.BuildExecArgv(req.Entrypoint, req.Args)
 	if err != nil {
 		return nil, err
 	}
 
 	var absWorkspace string
-	if skill.Permissions.Workspace != spec.WorkspaceNone || len(resolved.Files) > 0 {
+	if skill.Permissions.Workspace != spec.WorkspaceNone {
 		absWorkspace, err = ValidateWorkspaceDir(req.WorkspaceDir)
 		if err != nil {
 			return nil, err
 		}
-		// Enforce filesystem & symlink boundary checks on every `type: file` input.
-		for _, f := range resolved.Files {
-			if _, _, err := ResolveWorkspacePath(absWorkspace, f.RelPath); err != nil {
-				return nil, fmt.Errorf("tool %q file argument %q: %w", req.ToolName, f.Name, err)
-			}
-		}
 	}
+
+	sanitizedArgs, err := sanitizeExecArgs(argv[1:], absWorkspace, skill.Permissions.Workspace)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint %q argument: %w", req.Entrypoint, err)
+	}
+	cmd := make([]string, 0, 1+len(sanitizedArgs))
+	cmd = append(cmd, argv[0])
+	cmd = append(cmd, sanitizedArgs...)
 
 	execCtx := ctx
 	var cancel context.CancelFunc
-	if req.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+	timeout := effectiveExecTimeout(skill, req.Timeout)
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
@@ -329,19 +326,126 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 		execCtx,
 		entry.containerID,
 		entry.workingDir,
-		resolved.Command,
+		cmd,
 		execEnv,
 	)
 	if err != nil {
+		// Evict the warm-pool container when execution times out or is cancelled so
+		// orphaned in-container child processes (e.g. Chromium/FFmpeg) are terminated
+		// immediately on release (ADR-0018).
+		if execCtx.Err() != nil {
+			b.evictBrokenEntry(entry)
+		}
 		return nil, err
 	}
 
-	return &InvokeResult{
+	return &ExecResult{
 		Stdout:   stdout,
 		Stderr:   stderr,
 		ExitCode: exitCode,
 		Duration: time.Since(start),
 	}, nil
+}
+
+// effectiveExecTimeout resolves the per-call execution timeout per ADR-0018:
+// skill.Permissions.TimeoutSec acts as the upper bound; callers may tighten it
+// with a shorter positive requested timeout, but cannot exceed it.
+func effectiveExecTimeout(skill *spec.SkillSpec, requested time.Duration) time.Duration {
+	if skill != nil && skill.Permissions.TimeoutSec > 0 {
+		skillTimeout := time.Duration(skill.Permissions.TimeoutSec) * time.Second
+		if requested > 0 && requested < skillTimeout {
+			return requested
+		}
+		return skillTimeout
+	}
+	return requested
+}
+
+// sanitizeExecArgs validates host absolute path arguments per ADR-0016:
+//   - Relative paths and container POSIX paths (e.g. /workspace/..., /dev/stdout) pass through.
+//   - Host paths under absWorkspace (both standalone and `--flag=<path>` forms) are validated via
+//     ResolveWorkspacePath (including symlink checks) and rewritten to POSIX /workspace/... paths.
+//   - Host Windows drive/UNC paths outside absWorkspace (or when workspace is none) are rejected.
+func sanitizeExecArgs(args []string, absWorkspace string, wsAccess spec.WorkspaceAccess) ([]string, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	out := make([]string, len(args))
+	for i, arg := range args {
+		if strings.ContainsRune(arg, '\x00') {
+			return nil, fmt.Errorf("args[%d] must not contain NUL byte", i)
+		}
+
+		if strings.HasPrefix(arg, "-") {
+			if flag, val, hasEq := strings.Cut(arg, "="); hasEq && val != "" {
+				sanitizedVal, err := sanitizeSinglePathValue(val, absWorkspace, wsAccess)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = flag + "=" + sanitizedVal
+				continue
+			}
+		}
+
+		sanitized, err := sanitizeSinglePathValue(arg, absWorkspace, wsAccess)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = sanitized
+	}
+	return out, nil
+}
+
+func sanitizeSinglePathValue(val, absWorkspace string, wsAccess spec.WorkspaceAccess) (string, error) {
+	// Map host paths residing within absWorkspace into /workspace/... after symlink checks.
+	if wsAccess != spec.WorkspaceNone && absWorkspace != "" {
+		if rel, ok := matchHostWorkspacePrefix(absWorkspace, val); ok {
+			if rel == "" {
+				return ContainerWorkspaceDir, nil
+			}
+			_, containerPath, err := ResolveWorkspacePath(absWorkspace, rel)
+			if err != nil {
+				return "", err
+			}
+			return containerPath, nil
+		}
+	}
+
+	// Block explicit Windows drive-letter or UNC paths that did not match the authorized workspace.
+	if isWindowsHostPath(val) {
+		if wsAccess == spec.WorkspaceNone {
+			return "", fmt.Errorf("host absolute path %q is not allowed when workspace access is %q", val, spec.WorkspaceNone)
+		}
+		return "", fmt.Errorf("host absolute path escapes workspace boundary: %q", val)
+	}
+
+	return val, nil
+}
+
+func matchHostWorkspacePrefix(absWorkspace, arg string) (string, bool) {
+	if !filepath.IsAbs(arg) && !isWindowsHostPath(arg) {
+		return "", false
+	}
+	cleanWS := filepath.Clean(absWorkspace)
+	cleanArg := filepath.Clean(arg)
+	rel, err := relativePathPlatform(cleanWS, cleanArg)
+	if err != nil || escapesBoundary(rel) {
+		return "", false
+	}
+	if rel == "." {
+		return "", true
+	}
+	return rel, true
+}
+
+func isWindowsHostPath(arg string) bool {
+	if strings.HasPrefix(arg, `\\`) {
+		return true
+	}
+	if len(arg) >= 2 && ((arg[0] >= 'a' && arg[0] <= 'z') || (arg[0] >= 'A' && arg[0] <= 'Z')) && arg[1] == ':' {
+		return len(arg) == 2 || arg[2] == '\\' || arg[2] == '/'
+	}
+	return false
 }
 
 // Close stops and removes all active warm-pool containers managed by this backend
@@ -363,22 +467,12 @@ func (b *DockerBackend) Close() error {
 		entries = append(entries, entry)
 		delete(b.pool, name)
 	}
-	sessions := make([]*dockerStdioSession, 0, len(b.stdioSessions))
-	for sess := range b.stdioSessions {
-		sessions = append(sessions, sess)
-		delete(b.stdioSessions, sess)
-	}
 	b.mu.Unlock()
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	var firstErr error
-	for _, sess := range sessions {
-		if err := sess.closeWithContext(cleanupCtx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
 	for _, entry := range entries {
 		<-entry.ready
 		b.unregisterProxyUser(entry.proxyUser)

@@ -14,7 +14,7 @@ import (
 const (
 	// DefaultHTTPAddr binds Streamable HTTP strictly to loopback by default (ADR-0006).
 	DefaultHTTPAddr = "127.0.0.1:8765"
-	// DefaultIdleTTL controls upstream mcp-stdio session idle eviction (ADR-0008).
+	// DefaultIdleTTL controls warm-pool container idle eviction.
 	DefaultIdleTTL = 5 * time.Minute
 	// DefaultCallTimeout bounds individual tool executions when no tighter deadline exists.
 	DefaultCallTimeout = 5 * time.Minute

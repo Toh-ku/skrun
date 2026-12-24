@@ -20,10 +20,9 @@ const (
 	ManagedByValue    = "skrun"
 	LabelSkillName    = "skrun.skill"
 	LabelSkillVersion = "skrun.version"
-	LabelSkillMode    = "skrun.mode"
 
 	DefaultWarmPoolTTL = 5 * time.Minute
-	DefaultPidsLimit   = int64(256)
+	DefaultPidsLimit   = spec.DefaultPidsLimit
 	DefaultStopTimeout = 2 // seconds
 	DefaultTmpfsSpec   = "rw,noexec,nosuid,size=64m"
 
@@ -124,7 +123,22 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 	}
 	nanoCPUs := int64(math.Round(cpus * 1e9))
 
-	pidsLimit := DefaultPidsLimit
+	pidsLimit := skill.Permissions.PidsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = spec.DefaultPidsLimit
+	}
+
+	tmpfsMB := skill.Permissions.TmpfsMB
+	if tmpfsMB <= 0 {
+		tmpfsMB = spec.DefaultTmpfsMB
+	}
+	tmpfsSpec := fmt.Sprintf("rw,noexec,nosuid,size=%dm", tmpfsMB)
+
+	shmMB := skill.Permissions.ShmMB
+	if shmMB <= 0 {
+		shmMB = spec.DefaultShmMB
+	}
+	shmBytes := shmMB * 1024 * 1024
 
 	hostCfg := &container.HostConfig{
 		NetworkMode:    netMode,
@@ -133,8 +147,9 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 		Privileged:     false,
 		ReadonlyRootfs: true,
 		SecurityOpt:    []string{"no-new-privileges:true"},
+		ShmSize:        shmBytes,
 		Tmpfs: map[string]string{
-			"/tmp": DefaultTmpfsSpec,
+			"/tmp": tmpfsSpec,
 		},
 		Mounts: mounts,
 		Resources: container.Resources{
@@ -154,7 +169,7 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 }
 
 // buildSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "command" warm-pool containers enforcing ADR-0001, ADR-0003, and ADR-0011.
+// for warm-pool containers enforcing ADR-0001, ADR-0003, and ADR-0011.
 func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
 	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
 	if err != nil {
@@ -176,52 +191,7 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 			LabelManagedBy:    ManagedByValue,
 			LabelSkillName:    skill.Name,
 			LabelSkillVersion: skill.Version,
-			LabelSkillMode:    spec.ModeCommand,
 		},
-	}
-
-	return cfg, base.hostCfg, nil
-}
-
-// buildMCPStdioSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "mcp-stdio" attached containers enforcing ADR-0003, ADR-0008, and ADR-0011.
-func buildMCPStdioSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, env []string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
-	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	combinedEnv := make([]string, 0, len(base.extraEnv)+len(env))
-	combinedEnv = append(combinedEnv, base.extraEnv...)
-	combinedEnv = append(combinedEnv, env...)
-
-	stopTimeout := DefaultStopTimeout
-	cfg := &container.Config{
-		Image:           imageRef,
-		Env:             combinedEnv,
-		WorkingDir:      base.workingDir,
-		NetworkDisabled: base.netDisabled,
-		Tty:             false,
-		OpenStdin:       true,
-		StdinOnce:       false,
-		AttachStdin:     true,
-		AttachStdout:    true,
-		AttachStderr:    true,
-		StopTimeout:     &stopTimeout,
-		Labels: map[string]string{
-			LabelManagedBy:    ManagedByValue,
-			LabelSkillName:    skill.Name,
-			LabelSkillVersion: skill.Version,
-			LabelSkillMode:    spec.ModeMCPStdio,
-		},
-	}
-
-	// Optional top-level command overrides image ENTRYPOINT/CMD cleanly without shell wrapping.
-	if len(skill.Command) > 0 {
-		cfg.Entrypoint = strslice.StrSlice{skill.Command[0]}
-		if len(skill.Command) > 1 {
-			cfg.Cmd = strslice.StrSlice(skill.Command[1:])
-		}
 	}
 
 	return cfg, base.hostCfg, nil
@@ -262,7 +232,7 @@ func computeSandboxFingerprint(skill *spec.SkillSpec, imageRef, workspaceHostDir
 	domains := append([]string(nil), skill.Permissions.AllowedDomains...)
 	sort.Strings(domains)
 	return fmt.Sprintf(
-		"img=%s|net=%s|dom=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f",
+		"img=%s|net=%s|dom=%s|ws=%s|dir=%s|mem=%d|cpu=%.4f|tmpfs=%d|shm=%d|pids=%d",
 		imageRef,
 		skill.Permissions.Network,
 		strings.Join(domains, ","),
@@ -270,5 +240,8 @@ func computeSandboxFingerprint(skill *spec.SkillSpec, imageRef, workspaceHostDir
 		workspaceHostDir,
 		skill.Permissions.MemoryMB,
 		skill.Permissions.CPUs,
+		skill.Permissions.TmpfsMB,
+		skill.Permissions.ShmMB,
+		skill.Permissions.PidsLimit,
 	)
 }
