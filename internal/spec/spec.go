@@ -8,12 +8,6 @@ import (
 	"strings"
 )
 
-// Execution modes supported by SkillSpec.Mode.
-const (
-	ModeCommand  = "command"
-	ModeMCPStdio = "mcp-stdio"
-)
-
 // Default sandbox resource quotas applied when omitted in skill.yaml.
 const (
 	DefaultMemoryMB int64   = 512
@@ -74,8 +68,6 @@ type SkillSpec struct {
 	Description string      `yaml:"description" json:"description"`
 	Image       string      `yaml:"image" json:"image"`
 	Digest      string      `yaml:"digest,omitempty" json:"digest,omitempty"`
-	Mode        string      `yaml:"mode,omitempty" json:"mode,omitempty"`       // "command" (default) or "mcp-stdio"
-	Command     []string    `yaml:"command,omitempty" json:"command,omitempty"` // optional argv override for "mcp-stdio" mode
 	Permissions Permissions `yaml:"permissions" json:"permissions"`
 	Tools       []ToolSpec  `yaml:"tools,omitempty" json:"tools,omitempty"`
 }
@@ -109,9 +101,6 @@ type InputSpec struct {
 
 // ApplyDefaults populates least-privilege defaults for omitted optional fields.
 func (s *SkillSpec) ApplyDefaults() {
-	if s.Mode == "" {
-		s.Mode = ModeCommand
-	}
 	if s.Permissions.Network == "" {
 		s.Permissions.Network = NetworkNone
 	}
@@ -168,29 +157,12 @@ func (s *SkillSpec) Validate() error {
 		return fmt.Errorf("invalid image digest %q: expected sha256:<64 lowercase hex chars>", s.Digest)
 	}
 
-	switch s.Mode {
-	case ModeCommand, ModeMCPStdio:
-	default:
-		return fmt.Errorf("invalid skill mode: %q (expected %q or %q)", s.Mode, ModeCommand, ModeMCPStdio)
-	}
-
 	if err := validatePermissions(&s.Permissions); err != nil {
 		return err
 	}
 
-	if s.Mode == ModeCommand {
-		if len(s.Command) > 0 {
-			return fmt.Errorf("top-level command is only valid when mode is %q (declare command per tool in %q mode)", ModeMCPStdio, ModeCommand)
-		}
-		if len(s.Tools) == 0 {
-			return errors.New("command-mode skill must declare at least one tool")
-		}
-	}
-
-	if s.Mode == ModeMCPStdio && len(s.Command) > 0 {
-		if err := validateStaticCommand(s.Command); err != nil {
-			return fmt.Errorf("invalid top-level command: %w", err)
-		}
+	if len(s.Tools) == 0 {
+		return errors.New("skill must declare at least one tool")
 	}
 
 	seenTools := make(map[string]struct{}, len(s.Tools))
@@ -204,7 +176,7 @@ func (s *SkillSpec) Validate() error {
 		}
 		seenTools[tool.Name] = struct{}{}
 
-		if err := validateTool(tool, s.Mode, s.Permissions.Workspace); err != nil {
+		if err := validateTool(tool, s.Permissions.Workspace); err != nil {
 			return fmt.Errorf("tool %q: %w", tool.Name, err)
 		}
 	}
@@ -272,7 +244,7 @@ func validatePermissions(p *Permissions) error {
 	return nil
 }
 
-func validateTool(t *ToolSpec, mode string, skillWorkspace WorkspaceAccess) error {
+func validateTool(t *ToolSpec, skillWorkspace WorkspaceAccess) error {
 	dummyData := make(map[string]any, len(t.Inputs))
 
 	for paramName, in := range t.Inputs {
@@ -315,41 +287,21 @@ func validateTool(t *ToolSpec, mode string, skillWorkspace WorkspaceAccess) erro
 		}
 	}
 
-	if mode == ModeCommand {
-		if len(t.Command) == 0 {
-			return errors.New("command must not be empty")
-		}
-		if strings.TrimSpace(t.Command[0]) == "" {
-			return errors.New("command executable (argv[0]) must not be empty")
-		}
-		if isUnsafeShellEval(t.Command) {
-			return errors.New("interpolating template variables into a shell '-c' command string is forbidden; pass arguments as distinct argv elements")
-		}
-		for idx, rawArg := range t.Command {
-			if _, err := renderSingleArg(t.Name, idx, rawArg, dummyData); err != nil {
-				return fmt.Errorf("invalid command template at argv[%d]: %w", idx, err)
-			}
-		}
-	}
-
-	return nil
-}
-
-func validateStaticCommand(cmd []string) error {
-	if len(cmd) == 0 {
+	if len(t.Command) == 0 {
 		return errors.New("command must not be empty")
 	}
-	if strings.TrimSpace(cmd[0]) == "" {
+	if strings.TrimSpace(t.Command[0]) == "" {
 		return errors.New("command executable (argv[0]) must not be empty")
 	}
-	for i, arg := range cmd {
-		if strings.ContainsRune(arg, '\x00') {
-			return fmt.Errorf("argv[%d] must not contain NUL byte", i)
-		}
-	}
-	if isUnsafeShellEval(cmd) {
+	if isUnsafeShellEval(t.Command) {
 		return errors.New("interpolating template variables into a shell '-c' command string is forbidden; pass arguments as distinct argv elements")
 	}
+	for idx, rawArg := range t.Command {
+		if _, err := renderSingleArg(t.Name, idx, rawArg, dummyData); err != nil {
+			return fmt.Errorf("invalid command template at argv[%d]: %w", idx, err)
+		}
+	}
+
 	return nil
 }
 

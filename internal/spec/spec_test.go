@@ -18,9 +18,6 @@ func TestLoadFile_MediaKitExample(t *testing.T) {
 	if s.Name != "media-kit" {
 		t.Errorf("Name = %q, want %q", s.Name, "media-kit")
 	}
-	if s.Mode != ModeCommand {
-		t.Errorf("Mode = %q, want %q", s.Mode, ModeCommand)
-	}
 	if s.Permissions.Network != NetworkNone {
 		t.Errorf("Permissions.Network = %q, want %q", s.Permissions.Network, NetworkNone)
 	}
@@ -120,7 +117,7 @@ func TestLoadFile_MediaKitExample(t *testing.T) {
 	})
 }
 
-func TestParse_SecureDefaultsAndMCPMode(t *testing.T) {
+func TestParse_SecureDefaults(t *testing.T) {
 	t.Run("fills least-privilege defaults when omitted", func(t *testing.T) {
 		raw := `
 name: minimal-echo
@@ -137,9 +134,6 @@ tools:
 		if err != nil {
 			t.Fatalf("Parse failed: %v", err)
 		}
-		if s.Mode != ModeCommand {
-			t.Errorf("Mode = %q, want %q", s.Mode, ModeCommand)
-		}
 		if s.Permissions.Network != NetworkNone {
 			t.Errorf("Network = %q, want %q", s.Permissions.Network, NetworkNone)
 		}
@@ -151,53 +145,6 @@ tools:
 		}
 		if s.Permissions.CPUs != DefaultCPUs {
 			t.Errorf("CPUs = %v, want %v", s.Permissions.CPUs, DefaultCPUs)
-		}
-	})
-
-	t.Run("allows mcp-stdio skill without static tools list", func(t *testing.T) {
-		raw := `
-name: github-mcp
-image: ghcr.io/github/github-mcp-server:latest
-digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-mode: mcp-stdio
-permissions:
-  network: allowlist
-  allowed_domains:
-    - api.github.com
-    - "*.githubusercontent.com"
-  secrets:
-    - GITHUB_PERSONAL_ACCESS_TOKEN
-`
-		s, err := Parse([]byte(raw))
-		if err != nil {
-			t.Fatalf("Parse mcp-stdio failed: %v", err)
-		}
-		if s.Mode != ModeMCPStdio {
-			t.Errorf("Mode = %q, want %q", s.Mode, ModeMCPStdio)
-		}
-	})
-
-	t.Run("allows mcp-stdio skill with optional top-level command override", func(t *testing.T) {
-		raw := `
-name: fs-mcp
-image: node:22-alpine
-mode: mcp-stdio
-command:
-  - npx
-  - -y
-  - "@modelcontextprotocol/server-filesystem"
-  - /workspace
-permissions:
-  network: none
-  workspace: ro
-`
-		s, err := Parse([]byte(raw))
-		if err != nil {
-			t.Fatalf("Parse mcp-stdio with command failed: %v", err)
-		}
-		want := []string{"npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"}
-		if !reflect.DeepEqual(s.Command, want) {
-			t.Errorf("Command = %#v, want %#v", s.Command, want)
 		}
 	})
 }
@@ -389,37 +336,13 @@ tools:
 			wantSub: "invalid default value",
 		},
 		{
-			name: "top-level command rejected in command mode",
-			yaml: `
-name: demo
-image: alpine:3.20
-mode: command
-command: ["echo", "hi"]
-tools:
-  - name: say
-    command: ["echo", "hi"]
-`,
-			wantSub: "top-level command is only valid when mode is \"mcp-stdio\"",
-		},
-		{
-			name: "mcp-stdio empty executable rejected",
+			name: "legacy mode field rejected as unknown field after ADR-0015",
 			yaml: `
 name: demo
 image: alpine:3.20
 mode: mcp-stdio
-command: ["   ", "--flag"]
 `,
-			wantSub: "argv[0]) must not be empty",
-		},
-		{
-			name: "mcp-stdio unsafe shell template rejected",
-			yaml: `
-name: demo
-image: alpine:3.20
-mode: mcp-stdio
-command: ["sh", "-c", "run {{.arg}}"]
-`,
-			wantSub: "shell '-c' command string is forbidden",
+			wantSub: "field mode not found",
 		},
 	}
 

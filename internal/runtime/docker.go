@@ -31,7 +31,6 @@ type dockerClient interface {
 	ImageInspectWithRaw(ctx context.Context, imageID string) (types.ImageInspect, []byte, error)
 	ImagePull(ctx context.Context, refStr string, options image.PullOptions) (io.ReadCloser, error)
 	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
-	ContainerAttach(ctx context.Context, containerID string, options container.AttachOptions) (types.HijackedResponse, error)
 	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
 	ContainerInspect(ctx context.Context, containerID string) (types.ContainerJSON, error)
 	ContainerExecCreate(ctx context.Context, containerID string, options container.ExecOptions) (types.IDResponse, error)
@@ -108,10 +107,9 @@ type DockerBackend struct {
 
 	cleanupOnce sync.Once
 
-	mu            sync.Mutex
-	closed        bool
-	pool          map[string]*poolEntry
-	stdioSessions map[*dockerStdioSession]struct{}
+	mu     sync.Mutex
+	closed bool
+	pool   map[string]*poolEntry
 }
 
 // NewDockerBackend creates a DockerBackend connected to the local container engine socket
@@ -141,7 +139,6 @@ func newDockerBackendWithClient(cli dockerClient, opts ...DockerOption) *DockerB
 		egressListenAddr:  DefaultProxyListenAddr,
 		egressGatewayHost: DefaultProxyGatewayHost,
 		pool:              make(map[string]*poolEntry),
-		stdioSessions:     make(map[*dockerStdioSession]struct{}),
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -213,7 +210,6 @@ func (b *DockerBackend) ListManagedContainers(ctx context.Context) ([]ManagedCon
 		out = append(out, ManagedContainer{
 			ID:        shortID,
 			SkillName: c.Labels[LabelSkillName],
-			Mode:      c.Labels[LabelSkillMode],
 			Image:     c.Image,
 			State:     c.State,
 			Status:    c.Status,
@@ -270,9 +266,6 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 	}
 	if err := skill.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid skill spec: %w", err)
-	}
-	if skill.Mode != spec.ModeCommand {
-		return nil, fmt.Errorf("DockerBackend.Invoke supports %q mode skills (got %q)", spec.ModeCommand, skill.Mode)
 	}
 
 	resolved, err := skill.ResolveInvocation(req.ToolName, req.Args)
@@ -363,22 +356,12 @@ func (b *DockerBackend) Close() error {
 		entries = append(entries, entry)
 		delete(b.pool, name)
 	}
-	sessions := make([]*dockerStdioSession, 0, len(b.stdioSessions))
-	for sess := range b.stdioSessions {
-		sessions = append(sessions, sess)
-		delete(b.stdioSessions, sess)
-	}
 	b.mu.Unlock()
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	var firstErr error
-	for _, sess := range sessions {
-		if err := sess.closeWithContext(cleanupCtx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
 	for _, entry := range entries {
 		<-entry.ready
 		b.unregisterProxyUser(entry.proxyUser)

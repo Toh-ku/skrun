@@ -25,8 +25,7 @@ import (
 
 var _ Server = (*UnifiedServer)(nil)
 
-// UnifiedServer implements the unified skrun MCP Gateway aggregating command-mode
-// and mcp-stdio skills over both stdio and Streamable HTTP transports.
+// UnifiedServer implements the unified skrun MCP Gateway over both stdio and Streamable HTTP transports.
 type UnifiedServer struct {
 	store             SkillStore
 	backend           runtime.RuntimeBackend
@@ -40,11 +39,7 @@ type UnifiedServer struct {
 	errOut            io.Writer
 	getenv            func(string) (string, bool)
 
-	stdioPool *stdioClientPool
-
-	errMu     sync.Mutex
-	closeOnce sync.Once
-	closeErr  error
+	errMu sync.Mutex
 }
 
 // NewUnifiedServer constructs a UnifiedServer validating required dependencies.
@@ -56,10 +51,6 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 		return nil, errors.New("gateway runtime backend is required")
 	}
 
-	idleTTL := cfg.IdleTTL
-	if idleTTL <= 0 {
-		idleTTL = DefaultIdleTTL
-	}
 	callTimeout := cfg.CallTimeout
 	if callTimeout <= 0 {
 		callTimeout = DefaultCallTimeout
@@ -77,11 +68,6 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 		getenv = os.LookupEnv
 	}
 
-	var stdioPool *stdioClientPool
-	if stdioBackend, ok := cfg.Backend.(runtime.MCPStdioBackend); ok {
-		stdioPool = newStdioClientPool(stdioBackend, idleTTL, version)
-	}
-
 	return &UnifiedServer{
 		store:             cfg.Store,
 		backend:           cfg.Backend,
@@ -94,7 +80,6 @@ func NewUnifiedServer(cfg Config) (*UnifiedServer, error) {
 		version:           version,
 		errOut:            errOut,
 		getenv:            getenv,
-		stdioPool:         stdioPool,
 	}, nil
 }
 
@@ -177,14 +162,9 @@ func (g *UnifiedServer) serveListener(ctx context.Context, ln net.Listener) erro
 	}
 }
 
-// Close releases cached upstream mcp-stdio sessions cleanly.
+// Close releases gateway resources cleanly.
 func (g *UnifiedServer) Close() error {
-	g.closeOnce.Do(func() {
-		if g.stdioPool != nil {
-			g.closeErr = g.stdioPool.Close()
-		}
-	})
-	return g.closeErr
+	return nil
 }
 
 func (g *UnifiedServer) newMCPServer(caller string) *mcp.Server {
@@ -237,97 +217,32 @@ func (g *UnifiedServer) dynamicDispatchMiddleware(caller string) mcp.Middleware 
 	}
 }
 
-func (g *UnifiedServer) handleListTools(ctx context.Context, req mcp.Request) (*mcp.ListToolsResult, error) {
+func (g *UnifiedServer) handleListTools(ctx context.Context, _ mcp.Request) (*mcp.ListToolsResult, error) {
 	installed, err := g.store.ListInstalled(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list installed skills: %w", err)
 	}
 
-	workspaceDir := g.resolveWorkspace(ctx, req.GetSession())
-	activeMCPSkills := make(map[string]struct{})
 	tools := make([]*mcp.Tool, 0)
-
 	for _, item := range installed {
 		if item == nil || item.Package == nil || item.Package.Spec == nil {
 			continue
 		}
 		s := item.Package.Spec
-		switch s.Mode {
-		case "", spec.ModeCommand:
-			for i := range s.Tools {
-				t := &s.Tools[i]
-				tools = append(tools, &mcp.Tool{
-					Name:        FormatToolName(s.Name, t.Name),
-					Description: formatToolDescription(s, t.Description),
-					InputSchema: BuildToolInputSchema(t),
-				})
-			}
-
-		case spec.ModeMCPStdio:
-			activeMCPSkills[s.Name] = struct{}{}
-			upstreamTools, uerr := g.listUpstreamTools(ctx, s, workspaceDir)
-			if uerr != nil {
-				g.logWarn("skipping mcp-stdio skill %q during tools/list: %v", s.Name, uerr)
-				continue
-			}
-			tools = append(tools, upstreamTools...)
+		for i := range s.Tools {
+			t := &s.Tools[i]
+			tools = append(tools, &mcp.Tool{
+				Name:        FormatToolName(s.Name, t.Name),
+				Description: formatToolDescription(s, t.Description),
+				InputSchema: BuildToolInputSchema(t),
+			})
 		}
-	}
-
-	if g.stdioPool != nil {
-		g.stdioPool.evictUninstalled(activeMCPSkills)
 	}
 
 	sort.Slice(tools, func(i, j int) bool {
 		return tools[i].Name < tools[j].Name
 	})
 	return &mcp.ListToolsResult{Tools: tools}, nil
-}
-
-func (g *UnifiedServer) listUpstreamTools(ctx context.Context, skill *spec.SkillSpec, workspaceDir string) ([]*mcp.Tool, error) {
-	if g.stdioPool == nil {
-		return nil, fmt.Errorf("runtime backend does not support %q mode", spec.ModeMCPStdio)
-	}
-	effectiveWS, err := resolveSkillWorkspace(skill, workspaceDir)
-	if err != nil {
-		return nil, err
-	}
-	secrets, err := g.resolveSecretsForSkill(ctx, skill)
-	if err != nil {
-		return nil, err
-	}
-
-	listCtx, cancel := withTimeout(ctx, g.callTimeout)
-	defer cancel()
-
-	entry, err := g.stdioPool.acquire(listCtx, skill, effectiveWS, secrets)
-	if err != nil {
-		return nil, err
-	}
-	defer g.stdioPool.release(entry)
-
-	res, err := entry.clientSess.ListTools(listCtx, &mcp.ListToolsParams{})
-	if err != nil {
-		g.stdioPool.evictEntry(entry)
-		return nil, fmt.Errorf("upstream tools/list: %w", err)
-	}
-	if res == nil {
-		return nil, nil
-	}
-
-	out := make([]*mcp.Tool, 0, len(res.Tools))
-	for _, ut := range res.Tools {
-		if ut == nil || strings.TrimSpace(ut.Name) == "" {
-			continue
-		}
-		cloned := *ut
-		cloned.Name = FormatToolName(skill.Name, ut.Name)
-		if cloned.InputSchema == nil {
-			cloned.InputSchema = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		out = append(out, &cloned)
-	}
-	return out, nil
 }
 
 func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req mcp.Request) (*mcp.CallToolResult, error) {
@@ -412,14 +327,7 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 		return toolErrorResult(errText), nil
 	}
 
-	switch skill.Mode {
-	case "", spec.ModeCommand:
-		return g.invokeCommandTool(ctx, caller, skill, toolName, argsMap, sanitizedArgs, effectiveWS, secrets, secretVals, start)
-	case spec.ModeMCPStdio:
-		return g.invokeUpstreamTool(ctx, caller, skill, toolName, argsMap, sanitizedArgs, effectiveWS, secrets, secretVals, start)
-	default:
-		return nil, fmt.Errorf("unsupported skill mode %q", skill.Mode)
-	}
+	return g.invokeCommandTool(ctx, caller, skill, toolName, argsMap, sanitizedArgs, effectiveWS, secrets, secretVals, start)
 }
 
 func (g *UnifiedServer) invokeCommandTool(
@@ -501,112 +409,6 @@ func (g *UnifiedServer) invokeCommandTool(
 			&mcp.TextContent{Text: output},
 		},
 	}, nil
-}
-
-func (g *UnifiedServer) invokeUpstreamTool(
-	ctx context.Context,
-	caller string,
-	skill *spec.SkillSpec,
-	toolName string,
-	argsMap map[string]any,
-	sanitizedArgs string,
-	workspaceDir string,
-	secrets map[string]string,
-	secretVals []string,
-	start time.Time,
-) (*mcp.CallToolResult, error) {
-	if g.stdioPool == nil {
-		errText := fmt.Sprintf("runtime backend does not support %q mode skills", spec.ModeMCPStdio)
-		g.recordAudit(ctx, audit.Record{
-			Timestamp:  start.UTC(),
-			Caller:     caller,
-			SkillName:  skill.Name,
-			ToolName:   toolName,
-			ArgsJSON:   sanitizedArgs,
-			Status:     audit.StatusError,
-			ExitCode:   1,
-			DurationMS: time.Since(start).Milliseconds(),
-			ErrorMsg:   errText,
-		})
-		return toolErrorResult(errText), nil
-	}
-
-	callCtx, cancel := withTimeout(ctx, g.callTimeout)
-	defer cancel()
-
-	entry, err := g.stdioPool.acquire(callCtx, skill, workspaceDir, secrets)
-	if err != nil {
-		status := audit.StatusError
-		if isBlockedError(err) {
-			status = audit.StatusBlocked
-		}
-		errText := audit.SanitizeText(err.Error(), secretVals, audit.MaxErrorBytes)
-		g.recordAudit(ctx, audit.Record{
-			Timestamp:  start.UTC(),
-			Caller:     caller,
-			SkillName:  skill.Name,
-			ToolName:   toolName,
-			ArgsJSON:   sanitizedArgs,
-			Status:     status,
-			ExitCode:   1,
-			DurationMS: time.Since(start).Milliseconds(),
-			ErrorMsg:   errText,
-		})
-		return toolErrorResult(errText), nil
-	}
-	defer g.stdioPool.release(entry)
-
-	res, err := entry.clientSess.CallTool(callCtx, &mcp.CallToolParams{
-		Name:      toolName,
-		Arguments: argsMap,
-	})
-	if err != nil {
-		// Evict broken transport on transport-level error; keep session alive for JSON-RPC method errors.
-		var rpcErr *jsonrpc.Error
-		if !errors.As(err, &rpcErr) {
-			g.stdioPool.evictEntry(entry)
-		}
-		errText := audit.SanitizeText(err.Error(), secretVals, audit.MaxErrorBytes)
-		g.recordAudit(ctx, audit.Record{
-			Timestamp:  start.UTC(),
-			Caller:     caller,
-			SkillName:  skill.Name,
-			ToolName:   toolName,
-			ArgsJSON:   sanitizedArgs,
-			Status:     audit.StatusError,
-			ExitCode:   1,
-			DurationMS: time.Since(start).Milliseconds(),
-			ErrorMsg:   errText,
-		})
-		if rpcErr != nil && rpcErr.Code == jsonrpc.CodeInvalidParams {
-			return nil, rpcErr
-		}
-		return toolErrorResult(errText), nil
-	}
-
-	status := audit.StatusOK
-	exitCode := 0
-	errMsg := ""
-	if res != nil && res.IsError {
-		status = audit.StatusError
-		exitCode = 1
-		errMsg = audit.SanitizeText(extractTextSummary(res.Content), secretVals, audit.MaxErrorBytes)
-	}
-	g.recordAudit(ctx, audit.Record{
-		Timestamp:  start.UTC(),
-		Caller:     caller,
-		SkillName:  skill.Name,
-		ToolName:   toolName,
-		ArgsJSON:   sanitizedArgs,
-		Status:     status,
-		ExitCode:   exitCode,
-		DurationMS: time.Since(start).Milliseconds(),
-		ErrorMsg:   errMsg,
-	})
-	if res == nil {
-		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
-	}
-	return res, nil
 }
 
 func (g *UnifiedServer) handleListResources(ctx context.Context) (*mcp.ListResourcesResult, error) {

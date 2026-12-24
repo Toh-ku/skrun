@@ -47,7 +47,6 @@ type TapSkillEntry struct {
 	Tap         string `json:"tap"`
 	Name        string `json:"name"`
 	Version     string `json:"version,omitempty"`
-	Mode        string `json:"mode"`
 	Network     string `json:"network"`
 	Description string `json:"description,omitempty"`
 }
@@ -373,7 +372,7 @@ func (m *TapManager) Search(ctx context.Context, keyword string) ([]TapSkillEntr
 			}
 			s := pkg.Spec
 			if needle != "" {
-				haystack := strings.ToLower(t.Name + "/" + s.Name + " " + s.Description + " " + s.Mode)
+				haystack := strings.ToLower(t.Name + "/" + s.Name + " " + s.Description)
 				if !strings.Contains(haystack, needle) {
 					continue
 				}
@@ -382,7 +381,6 @@ func (m *TapManager) Search(ctx context.Context, keyword string) ([]TapSkillEntr
 				Tap:         t.Name,
 				Name:        s.Name,
 				Version:     s.Version,
-				Mode:        s.Mode,
 				Network:     string(s.Permissions.Network),
 				Description: s.Description,
 			})

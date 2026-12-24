@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/tohku/skrun/internal/spec"
@@ -25,28 +24,6 @@ type InvokeResult struct {
 	Duration time.Duration
 }
 
-// StdioSessionRequest encapsulates parameters for launching a long-lived
-// sandboxed MCP stdio container session (mode: "mcp-stdio").
-type StdioSessionRequest struct {
-	WorkspaceDir string
-	Secrets      map[string]string
-}
-
-// StdioSession represents an active sandboxed container attached over non-TTY
-// stdin/stdout streams (demultiplexed via stdcopy) for MCP stdio passthrough.
-type StdioSession interface {
-	// Stdin writes JSON-RPC frames to the container's standard input.
-	Stdin() io.WriteCloser
-	// Stdout reads pure JSON-RPC frames demultiplexed from the container's stdout.
-	Stdout() io.ReadCloser
-	// Stderr returns bounded diagnostic text captured from the container's stderr.
-	Stderr() string
-	// Done is closed once the container output stream exits or the session closes.
-	Done() <-chan struct{}
-	// Close stops and removes the underlying container and releases all stream handles.
-	Close() error
-}
-
 // EngineInfo summarizes the connected container engine metadata for diagnostics (e.g. `skrun doctor`).
 type EngineInfo struct {
 	ServerVersion string
@@ -59,7 +36,6 @@ type EngineInfo struct {
 type ManagedContainer struct {
 	ID        string
 	SkillName string
-	Mode      string
 	Image     string
 	State     string
 	Status    string
@@ -72,10 +48,4 @@ type RuntimeBackend interface {
 	HealthCheck(ctx context.Context) error
 	Invoke(ctx context.Context, skill *spec.SkillSpec, req InvokeRequest) (*InvokeResult, error)
 	Close() error
-}
-
-// MCPStdioBackend is an optional RuntimeBackend capability for running
-// mode: "mcp-stdio" OCI images over attached non-TTY stdio streams per ADR-0008.
-type MCPStdioBackend interface {
-	OpenStdioSession(ctx context.Context, skill *spec.SkillSpec, req StdioSessionRequest) (StdioSession, error)
 }

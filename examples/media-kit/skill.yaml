@@ -2,7 +2,6 @@ name: media-kit
 version: 1.0.0
 description: Containerized FFmpeg & ffprobe toolkit for local video inspection and GIF conversion.
 image: jrottenberg/ffmpeg:6-alpine
-mode: command
 
 permissions:
   network: none

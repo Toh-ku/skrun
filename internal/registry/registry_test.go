@@ -19,8 +19,8 @@ func TestLocalTapRegistry_ExamplesMediaKit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if !slices.Contains(names, "media-kit") || !slices.Contains(names, "filesystem-mcp") {
-		t.Errorf("List() = %v, want to include media-kit and filesystem-mcp", names)
+	if !slices.Contains(names, "media-kit") {
+		t.Errorf("List() = %v, want to include media-kit", names)
 	}
 	if !slices.IsSorted(names) {
 		t.Errorf("List() = %v, want sorted order", names)

@@ -389,10 +389,6 @@ func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []regis
 	if s.Digest != "" {
 		fmt.Fprintf(a.stdout, "Digest:      %s\n", s.Digest)
 	}
-	fmt.Fprintf(a.stdout, "Mode:        %s\n", s.Mode)
-	if len(s.Command) > 0 {
-		fmt.Fprintf(a.stdout, "Command:     %s\n", strings.Join(s.Command, " "))
-	}
 	fmt.Fprintln(a.stdout, "Permissions:")
 	if s.Permissions.Network == spec.NetworkAllowlist {
 		fmt.Fprintf(a.stdout, "  Network:   %s (%s)\n", s.Permissions.Network, strings.Join(s.Permissions.AllowedDomains, ", "))
@@ -450,7 +446,7 @@ func (a *app) cmdList(ctx context.Context, args []string) int {
 	}
 
 	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tVERSION\tMODE\tNETWORK\tWORKSPACE\tTOOLS")
+	fmt.Fprintln(tw, "NAME\tVERSION\tNETWORK\tWORKSPACE\tTOOLS")
 	for _, item := range installed {
 		s := item.Package.Spec
 		ver := s.Version
@@ -458,11 +454,8 @@ func (a *app) cmdList(ctx context.Context, args []string) int {
 			ver = "-"
 		}
 		toolsCol := strconv.Itoa(len(s.Tools))
-		if s.Mode == spec.ModeMCPStdio && len(s.Tools) == 0 {
-			toolsCol = "dynamic"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			s.Name, ver, s.Mode, s.Permissions.Network, s.Permissions.Workspace, toolsCol)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			s.Name, ver, s.Permissions.Network, s.Permissions.Workspace, toolsCol)
 	}
 	_ = tw.Flush()
 	return 0
@@ -561,16 +554,6 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 	}
 
 	skillSpec := installed.Package.Spec
-	if skillSpec.Mode == spec.ModeMCPStdio {
-		msg := fmt.Sprintf("skill %q uses mode %q; its tools are discovered dynamically over MCP.\nStart the unified gateway with `skrun serve` or connect your AI client via `skrun client connect <claude|cursor|codex|gemini>`.\n",
-			skillSpec.Name, spec.ModeMCPStdio)
-		if toolName != "" {
-			fmt.Fprintf(a.stderr, "error: cannot invoke %s/%s directly via `skrun run`: %s", skillSpec.Name, toolName, msg)
-			return 1
-		}
-		fmt.Fprint(a.stdout, msg)
-		return 0
-	}
 	if toolName == "" {
 		a.printSkillToolsHelp(skillSpec)
 		return 0
@@ -1295,14 +1278,14 @@ func (a *app) cmdTapSearch(ctx context.Context, tm *registry.TapManager, args []
 	}
 
 	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "TAP/SKILL\tVERSION\tMODE\tNETWORK\tDESCRIPTION")
+	fmt.Fprintln(tw, "TAP/SKILL\tVERSION\tNETWORK\tDESCRIPTION")
 	for _, e := range entries {
 		ver := e.Version
 		if ver == "" {
 			ver = "-"
 		}
-		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%s\t%s\n",
-			e.Tap, e.Name, ver, e.Mode, e.Network, summarizeTableCell(e.Description, 60))
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%s\n",
+			e.Tap, e.Name, ver, e.Network, summarizeTableCell(e.Description, 60))
 	}
 	_ = tw.Flush()
 	return 0

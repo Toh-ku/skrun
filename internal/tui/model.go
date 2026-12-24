@@ -12,7 +12,6 @@ import (
 	"github.com/tohku/skrun/internal/registry"
 	"github.com/tohku/skrun/internal/runtime"
 	"github.com/tohku/skrun/internal/secret"
-	"github.com/tohku/skrun/internal/spec"
 )
 
 // Tab identifies one of the four primary views defined in ADR-0013.
@@ -500,8 +499,8 @@ func (m Model) renderSkillsView() string {
 		return m.styles.muted.Render("No skills installed. Run `skrun install ./examples/media-kit` to add one.")
 	}
 
-	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-18s %-8s %-10s %-10s %-10s %s",
-		"NAME", "VERSION", "MODE", "NETWORK", "WORKSPACE", "TOOLS")))
+	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-18s %-8s %-10s %-10s %s",
+		"NAME", "VERSION", "NETWORK", "WORKSPACE", "TOOLS")))
 	b.WriteString("\n")
 
 	for i, item := range m.skills {
@@ -511,18 +510,14 @@ func (m Model) renderSkillsView() string {
 			ver = "-"
 		}
 		toolsCol := fmt.Sprintf("%d", len(s.Tools))
-		if s.Mode == spec.ModeMCPStdio && len(s.Tools) == 0 {
-			toolsCol = "dynamic"
-		}
 		prefix := "  "
 		if i == m.skillCursor {
 			prefix = "> "
 		}
-		line := fmt.Sprintf("%s%-18s %-8s %-10s %-10s %-10s %s",
+		line := fmt.Sprintf("%s%-18s %-8s %-10s %-10s %s",
 			prefix,
 			truncateRunes(s.Name, 18),
 			truncateRunes(ver, 8),
-			truncateRunes(s.Mode, 10),
 			truncateRunes(string(s.Permissions.Network), 10),
 			truncateRunes(string(s.Permissions.Workspace), 10),
 			toolsCol,
@@ -703,8 +698,8 @@ func (m Model) renderRuntimeView() string {
 		return b.String()
 	}
 
-	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-13s %-16s %-10s %-10s %s",
-		"CONTAINER_ID", "SKILL", "MODE", "STATE", "IMAGE")))
+	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-13s %-16s %-10s %s",
+		"CONTAINER_ID", "SKILL", "STATE", "IMAGE")))
 	b.WriteString("\n")
 
 	for i, c := range m.containers {
@@ -716,17 +711,12 @@ func (m Model) renderRuntimeView() string {
 		if skillLabel == "" {
 			skillLabel = "-"
 		}
-		modeLabel := c.Mode
-		if modeLabel == "" {
-			modeLabel = "-"
-		}
-		line := fmt.Sprintf("%s%-13s %-16s %-10s %-10s %s",
+		line := fmt.Sprintf("%s%-13s %-16s %-10s %s",
 			prefix,
 			truncateRunes(c.ID, 12),
 			truncateRunes(skillLabel, 16),
-			truncateRunes(modeLabel, 10),
 			truncateRunes(c.State, 10),
-			truncateRunes(c.Image, maxInt(m.width-58, 16)),
+			truncateRunes(c.Image, maxInt(m.width-48, 16)),
 		)
 		if i == m.runtimeCursor {
 			b.WriteString(m.styles.rowSelected.Render(line))

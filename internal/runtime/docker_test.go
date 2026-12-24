@@ -58,11 +58,9 @@ type fakeDockerClient struct {
 	execs            map[string]fakeExecRecord
 	networkCreateErr error
 
-	execHandler   func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
-	attachHandler func(containerID string, opts container.AttachOptions, stdin io.Reader, stdout, stderr io.Writer)
-	attachErr     error
-	startErr      error
-	closed        bool
+	execHandler func(rec fakeExecRecord) (stdout, stderr string, exitCode int, delay time.Duration)
+	startErr    error
+	closed      bool
 }
 
 func newFakeDockerClient() *fakeDockerClient {
@@ -150,48 +148,6 @@ func (f *fakeDockerClient) ContainerCreate(
 	}
 	f.mu.Unlock()
 	return container.CreateResponse{ID: id}, nil
-}
-
-func (f *fakeDockerClient) ContainerAttach(ctx context.Context, containerID string, options container.AttachOptions) (types.HijackedResponse, error) {
-	f.mu.Lock()
-	_, ok := f.containers[containerID]
-	handler := f.attachHandler
-	attachErr := f.attachErr
-	f.mu.Unlock()
-	if !ok {
-		return types.HijackedResponse{}, errdefs.NotFound(fmt.Errorf("no such container: %s", containerID))
-	}
-	if attachErr != nil {
-		return types.HijackedResponse{}, attachErr
-	}
-
-	serverConn, clientConn := net.Pipe()
-	var writeMu sync.Mutex
-	safeServer := &lockedWriter{mu: &writeMu, w: serverConn}
-	stdoutW := stdcopy.NewStdWriter(safeServer, stdcopy.Stdout)
-	stderrW := stdcopy.NewStdWriter(safeServer, stdcopy.Stderr)
-
-	go func() {
-		defer serverConn.Close()
-		if handler != nil {
-			handler(containerID, options, serverConn, stdoutW, stderrW)
-			return
-		}
-		_, _ = io.Copy(io.Discard, serverConn)
-	}()
-
-	return types.NewHijackedResponse(clientConn, "application/vnd.docker.multiplexed-stream"), nil
-}
-
-type lockedWriter struct {
-	mu *sync.Mutex
-	w  io.Writer
-}
-
-func (lw *lockedWriter) Write(p []byte) (int, error) {
-	lw.mu.Lock()
-	defer lw.mu.Unlock()
-	return lw.w.Write(p)
 }
 
 func (f *fakeDockerClient) ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error {
@@ -707,7 +663,6 @@ func TestDockerBackend_ListManagedContainers(t *testing.T) {
 			Labels: map[string]string{
 				LabelManagedBy: ManagedByValue,
 				LabelSkillName: "media-kit",
-				LabelSkillMode: spec.ModeCommand,
 			},
 		},
 	}
@@ -719,7 +674,7 @@ func TestDockerBackend_ListManagedContainers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListManagedContainers: %v", err)
 	}
-	if len(list) != 1 || list[0].ID != "abcdef123456" || list[0].SkillName != "media-kit" || list[0].Mode != spec.ModeCommand {
+	if len(list) != 1 || list[0].ID != "abcdef123456" || list[0].SkillName != "media-kit" {
 		t.Errorf("unexpected managed containers: %+v", list)
 	}
 }

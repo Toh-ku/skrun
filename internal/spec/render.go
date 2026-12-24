@@ -37,9 +37,6 @@ func (s *SkillSpec) ResolveInvocation(toolName string, rawArgs map[string]any) (
 	if s == nil {
 		return nil, errors.New("skill spec is nil")
 	}
-	if s.Mode != "" && s.Mode != ModeCommand {
-		return nil, fmt.Errorf("ResolveInvocation is only supported for %q mode skills (got %q)", ModeCommand, s.Mode)
-	}
 	tool, ok := s.FindTool(toolName)
 	if !ok {
 		return nil, fmt.Errorf("tool %q not found in skill %q", toolName, s.Name)

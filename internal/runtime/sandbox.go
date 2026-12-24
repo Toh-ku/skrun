@@ -20,7 +20,6 @@ const (
 	ManagedByValue    = "skrun"
 	LabelSkillName    = "skrun.skill"
 	LabelSkillVersion = "skrun.version"
-	LabelSkillMode    = "skrun.mode"
 
 	DefaultWarmPoolTTL = 5 * time.Minute
 	DefaultPidsLimit   = int64(256)
@@ -154,7 +153,7 @@ func buildSandboxBase(skill *spec.SkillSpec, workspaceHostDir string, allowlist 
 }
 
 // buildSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "command" warm-pool containers enforcing ADR-0001, ADR-0003, and ADR-0011.
+// for warm-pool containers enforcing ADR-0001, ADR-0003, and ADR-0011.
 func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
 	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
 	if err != nil {
@@ -176,52 +175,7 @@ func buildSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir strin
 			LabelManagedBy:    ManagedByValue,
 			LabelSkillName:    skill.Name,
 			LabelSkillVersion: skill.Version,
-			LabelSkillMode:    spec.ModeCommand,
 		},
-	}
-
-	return cfg, base.hostCfg, nil
-}
-
-// buildMCPStdioSandboxConfigs constructs least-privilege Docker Config and HostConfig
-// for mode: "mcp-stdio" attached containers enforcing ADR-0003, ADR-0008, and ADR-0011.
-func buildMCPStdioSandboxConfigs(skill *spec.SkillSpec, imageRef, workspaceHostDir string, env []string, allowlist *allowlistBinding) (*container.Config, *container.HostConfig, error) {
-	base, err := buildSandboxBase(skill, workspaceHostDir, allowlist)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	combinedEnv := make([]string, 0, len(base.extraEnv)+len(env))
-	combinedEnv = append(combinedEnv, base.extraEnv...)
-	combinedEnv = append(combinedEnv, env...)
-
-	stopTimeout := DefaultStopTimeout
-	cfg := &container.Config{
-		Image:           imageRef,
-		Env:             combinedEnv,
-		WorkingDir:      base.workingDir,
-		NetworkDisabled: base.netDisabled,
-		Tty:             false,
-		OpenStdin:       true,
-		StdinOnce:       false,
-		AttachStdin:     true,
-		AttachStdout:    true,
-		AttachStderr:    true,
-		StopTimeout:     &stopTimeout,
-		Labels: map[string]string{
-			LabelManagedBy:    ManagedByValue,
-			LabelSkillName:    skill.Name,
-			LabelSkillVersion: skill.Version,
-			LabelSkillMode:    spec.ModeMCPStdio,
-		},
-	}
-
-	// Optional top-level command overrides image ENTRYPOINT/CMD cleanly without shell wrapping.
-	if len(skill.Command) > 0 {
-		cfg.Entrypoint = strslice.StrSlice{skill.Command[0]}
-		if len(skill.Command) > 1 {
-			cfg.Cmd = strslice.StrSlice(skill.Command[1:])
-		}
 	}
 
 	return cfg, base.hostCfg, nil

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,9 +30,6 @@ type fakeGatewayBackend struct {
 	invokeFn  func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error)
 	lastSkill *spec.SkillSpec
 	lastReq   runtime.InvokeRequest
-
-	openStdioFn func(ctx context.Context, skill *spec.SkillSpec, req runtime.StdioSessionRequest) (runtime.StdioSession, error)
-	openCount   atomic.Int32
 }
 
 func (f *fakeGatewayBackend) HealthCheck(ctx context.Context) error { return nil }
@@ -51,68 +46,7 @@ func (f *fakeGatewayBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, 
 	return &runtime.InvokeResult{Stdout: "ok", ExitCode: 0, Duration: 5 * time.Millisecond}, nil
 }
 
-func (f *fakeGatewayBackend) OpenStdioSession(ctx context.Context, skill *spec.SkillSpec, req runtime.StdioSessionRequest) (runtime.StdioSession, error) {
-	f.openCount.Add(1)
-	if f.openStdioFn == nil {
-		return nil, errors.New("no stdio handler configured")
-	}
-	return f.openStdioFn(ctx, skill, req)
-}
-
 func (f *fakeGatewayBackend) Close() error { return nil }
-
-type pipeStdioSession struct {
-	stdinW  *io.PipeWriter
-	stdoutR *io.PipeReader
-	done    chan struct{}
-	cancel  context.CancelFunc
-	once    sync.Once
-}
-
-func startFakeUpstreamMCPServer(t *testing.T, server *mcp.Server) *pipeStdioSession {
-	t.Helper()
-	// client writes -> stdinW -> stdinR -> upstream server reads
-	// upstream server writes -> stdoutW -> stdoutR -> client reads
-	stdinR, stdinW := io.Pipe()
-	stdoutR, stdoutW := io.Pipe()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		defer stdoutW.Close()
-		defer stdinR.Close()
-		_ = server.Run(ctx, &mcp.IOTransport{
-			Reader: stdinR,
-			Writer: stdoutW,
-		})
-	}()
-
-	return &pipeStdioSession{
-		stdinW:  stdinW,
-		stdoutR: stdoutR,
-		done:    done,
-		cancel:  cancel,
-	}
-}
-
-func (s *pipeStdioSession) Stdin() io.WriteCloser { return s.stdinW }
-func (s *pipeStdioSession) Stdout() io.ReadCloser { return s.stdoutR }
-func (s *pipeStdioSession) Stderr() string        { return "" }
-func (s *pipeStdioSession) Done() <-chan struct{} { return s.done }
-func (s *pipeStdioSession) Close() error {
-	s.once.Do(func() {
-		s.cancel()
-		_ = s.stdinW.Close()
-		_ = s.stdoutR.Close()
-		select {
-		case <-s.done:
-		case <-time.After(time.Second):
-		}
-	})
-	return nil
-}
 
 func newTestManager(t *testing.T) *registry.Manager {
 	t.Helper()
@@ -317,146 +251,6 @@ tools:
 	cancelSrv()
 	if err := <-srvDone; err != nil {
 		t.Errorf("ServeTransport returned unexpected error: %v", err)
-	}
-}
-
-func TestGateway_MCPStdioPassthroughPoolAndCrashRecovery(t *testing.T) {
-	mgr := newTestManager(t)
-	installTestSkill(t, mgr, `
-name: demo-mcp
-version: 1.0.0
-image: mcp/demo:1.0
-mode: mcp-stdio
-permissions:
-  network: none
-  workspace: none
-  secrets:
-    - UPSTREAM_SECRET
-`, "# Demo MCP Workflow\n")
-
-	auditLogger, err := audit.NewSQLiteLogger(audit.WithHomeDir(mgr.HomeDir()))
-	if err != nil {
-		t.Fatalf("NewSQLiteLogger: %v", err)
-	}
-	defer auditLogger.Close()
-
-	var (
-		mu       sync.Mutex
-		sessions []*pipeStdioSession
-	)
-	backend := &fakeGatewayBackend{
-		openStdioFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.StdioSessionRequest) (runtime.StdioSession, error) {
-			if req.Secrets["UPSTREAM_SECRET"] != "s3cr3t-value" {
-				return nil, errors.New("missing whitelisted UPSTREAM_SECRET")
-			}
-			upstream := mcp.NewServer(&mcp.Implementation{Name: "upstream-demo", Version: "1.0.0"}, nil)
-			upstream.AddTool(&mcp.Tool{
-				Name:        "greet",
-				Description: "Greet a user from inside the container",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"name": map[string]any{"type": "string"},
-					},
-					"required": []string{"name"},
-				},
-			}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				var args map[string]any
-				_ = json.Unmarshal(req.Params.Arguments, &args)
-				return &mcp.CallToolResult{
-					Content: []mcp.Content{
-						&mcp.TextContent{Text: "hello " + args["name"].(string)},
-					},
-				}, nil
-			})
-			ps := startFakeUpstreamMCPServer(t, upstream)
-			mu.Lock()
-			sessions = append(sessions, ps)
-			mu.Unlock()
-			return ps, nil
-		},
-	}
-
-	gw, err := NewUnifiedServer(Config{
-		Store:   mgr,
-		Backend: backend,
-		Audit:   auditLogger,
-		IdleTTL: 200 * time.Millisecond,
-		Getenv: func(k string) (string, bool) {
-			if k == "UPSTREAM_SECRET" {
-				return "s3cr3t-value", true
-			}
-			return "", false
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewUnifiedServer: %v", err)
-	}
-	defer gw.Close()
-
-	srvTransport, cliTransport := mcp.NewInMemoryTransports()
-	srvCtx, cancelSrv := context.WithCancel(context.Background())
-	defer cancelSrv()
-	go func() { _ = gw.ServeTransport(srvCtx, srvTransport, audit.CallerMCPStdio) }()
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
-	cs, err := client.Connect(context.Background(), cliTransport, nil)
-	if err != nil {
-		t.Fatalf("client.Connect: %v", err)
-	}
-	defer cs.Close()
-
-	// 1. tools/list dynamically discovers upstream greet tool as demo-mcp__greet.
-	listRes, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
-	if err != nil || len(listRes.Tools) != 1 || listRes.Tools[0].Name != "demo-mcp__greet" {
-		t.Fatalf("unexpected tools/list for mcp-stdio: err=%v tools=%+v", err, listRes)
-	}
-
-	// 2. CallTool reuses the warm upstream session (openCount stays 1).
-	callRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "demo-mcp__greet",
-		Arguments: map[string]any{"name": "skrun"},
-	})
-	if err != nil || callRes.IsError || extractTextSummary(callRes.Content) != "hello skrun" {
-		t.Fatalf("unexpected upstream CallTool result: err=%v res=%+v", err, callRes)
-	}
-	if got := backend.openCount.Load(); got != 1 {
-		t.Fatalf("expected warm pool reuse (openCount=1), got %d", got)
-	}
-
-	// 3. Simulate container crash: closing the session forces transparent recovery on next call.
-	mu.Lock()
-	firstSess := sessions[0]
-	mu.Unlock()
-	_ = firstSess.Close()
-
-	callRes2, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "demo-mcp__greet",
-		Arguments: map[string]any{"name": "recovered"},
-	})
-	if err != nil || callRes2.IsError || extractTextSummary(callRes2.Content) != "hello recovered" {
-		t.Fatalf("expected transparent crash recovery, err=%v res=%+v", err, callRes2)
-	}
-	if got := backend.openCount.Load(); got != 2 {
-		t.Fatalf("expected openCount=2 after crash recovery, got %d", got)
-	}
-
-	// 4. Verify audit log recorded both upstream invocations.
-	recs, err := auditLogger.Query(context.Background(), audit.QueryFilter{SkillName: "demo-mcp"})
-	if err != nil || len(recs) != 2 {
-		t.Fatalf("expected 2 audit records for demo-mcp, err=%v len=%d", err, len(recs))
-	}
-
-	// 5. Idle TTL evicts the upstream session automatically.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if gw.stdioPool.size() == 0 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if gw.stdioPool.size() != 0 {
-		t.Errorf("expected idle TTL to evict upstream mcp-stdio session, pool size=%d", gw.stdioPool.size())
 	}
 }
 

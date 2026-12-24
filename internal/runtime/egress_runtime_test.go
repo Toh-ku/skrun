@@ -52,7 +52,6 @@ func offlineEgressStarter() egressProxyStarter {
 func TestDockerBackend_EgressAllowlistIsolatedNetworkAndProxyEnv(t *testing.T) {
 	fake := newFakeDockerClient()
 	fake.images["alpine:3.20"] = types.ImageInspect{ID: "sha256:alpine"}
-	fake.images["mcp/github:1.0"] = types.ImageInspect{ID: "sha256:github"}
 
 	backend := newDockerBackendWithClient(
 		fake,
@@ -123,43 +122,6 @@ tools:
 	}
 	if fake.createSeq != 2 {
 		t.Errorf("expected container recreation on allowed_domains change, createSeq = %d, want 2", fake.createSeq)
-	}
-
-	// 3. mode: mcp-stdio skill with network: allowlist also attaches to internal network + proxy env.
-	mcpSkill, err := spec.Parse([]byte(`
-name: github-mcp
-image: mcp/github:1.0
-mode: mcp-stdio
-permissions:
-  network: allowlist
-  allowed_domains:
-    - api.github.com
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, err := backend.OpenStdioSession(context.Background(), mcpSkill, StdioSessionRequest{})
-	if err != nil {
-		t.Fatalf("OpenStdioSession allowlist failed: %v", err)
-	}
-	defer sess.Close()
-
-	fake.mu.Lock()
-	var mcpCtr *fakeContainerState
-	for _, c := range fake.containers {
-		if c.cfg.Labels[LabelSkillName] == "github-mcp" {
-			mcpCtr = c
-		}
-	}
-	fake.mu.Unlock()
-	if mcpCtr == nil {
-		t.Fatal("expected github-mcp container")
-	}
-	if mcpCtr.hostCfg.NetworkMode != container.NetworkMode(AllowlistNetworkName) {
-		t.Errorf("mcp-stdio NetworkMode = %q, want %q", mcpCtr.hostCfg.NetworkMode, AllowlistNetworkName)
-	}
-	if !hasEnvPrefix(mcpCtr.cfg.Env, "HTTPS_PROXY=http://") {
-		t.Errorf("mcp-stdio missing HTTPS_PROXY env: %v", mcpCtr.cfg.Env)
 	}
 }
 
