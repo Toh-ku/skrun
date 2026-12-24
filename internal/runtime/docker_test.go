@@ -633,6 +633,62 @@ entrypoints: ["echo"]
 		}); err == nil || !strings.Contains(err.Error(), "escapes workspace boundary") {
 			t.Fatalf("expected host path escape rejection, got: %v", err)
 		}
+
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint:   "ffprobe",
+			Args:         []string{`--input=Z:\outside\secret.mp4`},
+			WorkspaceDir: ws,
+		}); err == nil || !strings.Contains(err.Error(), "escapes workspace boundary") {
+			t.Fatalf("expected --flag=host-path escape rejection, got: %v", err)
+		}
+
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint:   "ffprobe",
+			Args:         []string{`--input=\\server\share\secret.mp4`},
+			WorkspaceDir: ws,
+		}); err == nil || !strings.Contains(err.Error(), "escapes workspace boundary") {
+			t.Fatalf("expected --flag=UNC escape rejection, got: %v", err)
+		}
+
+		// Rewrites --flag=<workspace-path> into /workspace/... while allowing benign colon flags like --codec=v:0.
+		var captured fakeExecRecord
+		fake.execHandler = func(rec fakeExecRecord) (string, string, int, time.Duration) {
+			captured = rec
+			return "ok", "", 0, 0
+		}
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint:   "ffprobe",
+			Args:         []string{"--input=" + filepath.Join(ws, "clips", "demo.mp4"), "--codec=v:0", "a:0"},
+			WorkspaceDir: ws,
+		}); err != nil {
+			t.Fatalf("Exec with --flag=<ws-path> and colon specifiers failed: %v", err)
+		}
+		wantCmd := []string{"ffprobe", "--input=/workspace/clips/demo.mp4", "--codec=v:0", "a:0"}
+		if !reflect.DeepEqual(captured.opts.Cmd, wantCmd) {
+			t.Errorf("Exec Cmd = %v, want %v", captured.opts.Cmd, wantCmd)
+		}
+	})
+
+	t.Run("requested timeout cannot exceed skill permissions.timeout_sec", func(t *testing.T) {
+		skill, err := spec.Parse([]byte(`
+name: bounded-skill
+image: alpine:3.20
+entrypoints: ["echo"]
+permissions:
+  timeout_sec: 45
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := effectiveExecTimeout(skill, 0); got != 45*time.Second {
+			t.Errorf("effectiveExecTimeout(0) = %v, want 45s", got)
+		}
+		if got := effectiveExecTimeout(skill, 15*time.Second); got != 15*time.Second {
+			t.Errorf("effectiveExecTimeout(15s) = %v, want 15s (tightened)", got)
+		}
+		if got := effectiveExecTimeout(skill, 2*time.Hour); got != 45*time.Second {
+			t.Errorf("effectiveExecTimeout(2h) = %v, want 45s (clamped to timeout_sec)", got)
+		}
 	})
 
 	t.Run("execution timeout interrupts blocked stream and evicts warm container", func(t *testing.T) {

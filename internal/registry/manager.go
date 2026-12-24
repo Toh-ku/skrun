@@ -352,6 +352,21 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 
 	_, prevStatErr := os.Stat(installDir)
 	previouslyInstalled := prevStatErr == nil
+	var prevPkg *SkillPackage
+	if previouslyInstalled {
+		if loaded, lerr := LoadPackageFromDir(installDir); lerr == nil {
+			prevPkg = loaded
+		}
+	}
+
+	manifestBytes := pkg.RawSpec
+	if len(manifestBytes) == 0 {
+		var marshalErr error
+		manifestBytes, marshalErr = yaml.Marshal(pkg.Spec)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("marshal skill spec: %w", marshalErr)
+		}
+	}
 
 	// Sync to agent directories first so unmanaged-skill collisions fail cleanly before
 	// mutating local state (and roll back partial syncs on multi-target error).
@@ -360,9 +375,7 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 	for _, syncer := range m.syncers {
 		syncedPath, syncErr := syncer.SyncSkill(name, pkg.Workflow, pkg.Docs, opts.Force)
 		if syncErr != nil {
-			for _, prev := range syncedAdapters {
-				_ = prev.UnsyncSkill(name)
-			}
+			rollbackSyncers(syncedAdapters, name, prevPkg)
 			return nil, fmt.Errorf("sync SKILL.md to %s: %w", syncer.ID(), syncErr)
 		}
 		synced = append(synced, SyncedTarget{
@@ -370,21 +383,6 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 			Path:   syncedPath,
 		})
 		syncedAdapters = append(syncedAdapters, syncer)
-	}
-
-	manifestBytes := pkg.RawSpec
-	if len(manifestBytes) == 0 {
-		var marshalErr error
-		manifestBytes, marshalErr = yaml.Marshal(pkg.Spec)
-		if marshalErr != nil {
-			rollbackSyncers(syncedAdapters, name)
-			return nil, fmt.Errorf("marshal skill spec: %w", marshalErr)
-		}
-	}
-
-	if err := os.MkdirAll(installDir, 0o755); err != nil {
-		rollbackSyncers(syncedAdapters, name)
-		return nil, fmt.Errorf("create skill install dir %q: %w", installDir, err)
 	}
 
 	source := opts.Source
@@ -400,40 +398,78 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		if !previouslyInstalled {
-			_ = os.RemoveAll(installDir)
-			rollbackSyncers(syncedAdapters, name)
-		}
+		rollbackSyncers(syncedAdapters, name, prevPkg)
 		return nil, fmt.Errorf("marshal install metadata: %w", err)
 	}
 
-	if err := writeFileAtomic(filepath.Join(installDir, ManifestFilename), manifestBytes, 0o644); err != nil {
-		if !previouslyInstalled {
-			_ = os.RemoveAll(installDir)
-			rollbackSyncers(syncedAdapters, name)
+	// Stage the complete skill package in a private temp directory under m.homeDir
+	// before atomically swapping it into place, ensuring failed upgrades never leave
+	// split state between client sync directories and the local skill store.
+	tmpRoot := filepath.Join(m.homeDir, ".tmp")
+	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
+		return nil, fmt.Errorf("create staging root %q: %w", tmpRoot, err)
+	}
+	defer func() { _ = os.Remove(tmpRoot) }()
+
+	stageDir, err := os.MkdirTemp(tmpRoot, "install-"+name+"-*")
+	if err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
+		return nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	stageCommitted := false
+	defer func() {
+		if !stageCommitted {
+			_ = os.RemoveAll(stageDir)
 		}
+	}()
+
+	if err := writeFileAtomic(filepath.Join(stageDir, ManifestFilename), manifestBytes, 0o644); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
 		return nil, fmt.Errorf("persist %s: %w", ManifestFilename, err)
 	}
-	if err := writeFileAtomic(filepath.Join(installDir, WorkflowFilename), []byte(pkg.Workflow), 0o644); err != nil {
-		if !previouslyInstalled {
-			_ = os.RemoveAll(installDir)
-			rollbackSyncers(syncedAdapters, name)
-		}
+	if err := writeFileAtomic(filepath.Join(stageDir, WorkflowFilename), []byte(pkg.Workflow), 0o644); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
 		return nil, fmt.Errorf("persist %s: %w", WorkflowFilename, err)
 	}
-	if err := persistStaticDocAssets(installDir, pkg.Docs); err != nil {
-		if !previouslyInstalled {
-			_ = os.RemoveAll(installDir)
-			rollbackSyncers(syncedAdapters, name)
-		}
+	if err := persistStaticDocAssets(stageDir, pkg.Docs); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
 		return nil, fmt.Errorf("persist static doc assets: %w", err)
 	}
-	if err := writeFileAtomic(filepath.Join(installDir, installMetaFilename), append(metaBytes, '\n'), 0o644); err != nil {
-		if !previouslyInstalled {
-			_ = os.RemoveAll(installDir)
-			rollbackSyncers(syncedAdapters, name)
-		}
+	if err := writeFileAtomic(filepath.Join(stageDir, installMetaFilename), append(metaBytes, '\n'), 0o644); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
 		return nil, fmt.Errorf("persist %s: %w", installMetaFilename, err)
+	}
+
+	if err := os.MkdirAll(m.SkillsStoreDir(), 0o755); err != nil {
+		rollbackSyncers(syncedAdapters, name, prevPkg)
+		return nil, fmt.Errorf("create skills store dir: %w", err)
+	}
+
+	if previouslyInstalled {
+		backupDir, berr := os.MkdirTemp(tmpRoot, "backup-"+name+"-*")
+		if berr != nil {
+			rollbackSyncers(syncedAdapters, name, prevPkg)
+			return nil, fmt.Errorf("create backup path: %w", berr)
+		}
+		_ = os.RemoveAll(backupDir)
+		if err := os.Rename(installDir, backupDir); err != nil {
+			rollbackSyncers(syncedAdapters, name, prevPkg)
+			return nil, fmt.Errorf("prepare upgrade swap for %q: %w", installDir, err)
+		}
+		if err := os.Rename(stageDir, installDir); err != nil {
+			_ = os.Rename(backupDir, installDir)
+			rollbackSyncers(syncedAdapters, name, prevPkg)
+			return nil, fmt.Errorf("commit upgraded skill dir %q: %w", installDir, err)
+		}
+		stageCommitted = true
+		_ = os.RemoveAll(backupDir)
+	} else {
+		if err := os.Rename(stageDir, installDir); err != nil {
+			rollbackSyncers(syncedAdapters, name, prevPkg)
+			return nil, fmt.Errorf("commit skill install dir %q: %w", installDir, err)
+		}
+		stageCommitted = true
 	}
 
 	return &InstalledSkill{
@@ -560,9 +596,13 @@ func (m *Manager) resolveInstalledSkillDir(name string) (string, error) {
 	return joined, nil
 }
 
-func rollbackSyncers(syncers []ClientSyncer, name string) {
+func rollbackSyncers(syncers []ClientSyncer, name string, prevPkg *SkillPackage) {
 	for _, s := range syncers {
-		_ = s.UnsyncSkill(name)
+		if prevPkg != nil {
+			_, _ = s.SyncSkill(name, prevPkg.Workflow, prevPkg.Docs, true)
+		} else {
+			_ = s.UnsyncSkill(name)
+		}
 	}
 }
 

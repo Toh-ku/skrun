@@ -678,12 +678,13 @@ func (a *app) cmdExec(ctx context.Context, args []string) int {
 	}
 	defer backend.Close()
 
+	effectiveTimeout := effectiveExecTimeout(skillSpec, timeout)
 	res, err := backend.Exec(ctx, skillSpec, runtime.ExecRequest{
 		Entrypoint:   entrypoint,
 		Args:         execArgs,
 		WorkspaceDir: workspaceDir,
 		Secrets:      secrets,
-		Timeout:      timeout,
+		Timeout:      effectiveTimeout,
 	})
 	if err != nil {
 		status := audit.StatusError
@@ -2388,6 +2389,17 @@ func parseExecGlobalFlag(args []string, idx int, workspaceDir *string, timeout *
 	default:
 		return idx, fmt.Errorf("unknown exec option: %s", arg)
 	}
+}
+
+func effectiveExecTimeout(skill *spec.SkillSpec, requested time.Duration) time.Duration {
+	if skill != nil && skill.Permissions.TimeoutSec > 0 {
+		skillTimeout := time.Duration(skill.Permissions.TimeoutSec) * time.Second
+		if requested > 0 && requested < skillTimeout {
+			return requested
+		}
+		return skillTimeout
+	}
+	return requested
 }
 
 func isHelpFlag(arg string) bool {

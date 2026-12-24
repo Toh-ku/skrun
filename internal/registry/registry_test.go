@@ -445,3 +445,128 @@ func TestSyncer_RejectsInvalidDocPaths(t *testing.T) {
 		}
 	}
 }
+
+type stubRecordingSyncer struct {
+	id       ClientID
+	failNext bool
+	workflow string
+	docs     []SkillDocFile
+}
+
+func (s *stubRecordingSyncer) ID() ClientID        { return s.id }
+func (s *stubRecordingSyncer) DisplayName() string { return string(s.id) }
+func (s *stubRecordingSyncer) SkillsDir() string   { return "/stub" }
+func (s *stubRecordingSyncer) Detect() ClientStatus {
+	return ClientStatus{ID: s.id, DisplayName: string(s.id), SkillsDir: "/stub", Exists: true}
+}
+func (s *stubRecordingSyncer) SyncSkill(skillName, workflow string, docs []SkillDocFile, force bool) (string, error) {
+	if s.failNext {
+		s.failNext = false
+		return "", errors.New("simulated sync failure")
+	}
+	s.workflow = workflow
+	s.docs = append([]SkillDocFile(nil), docs...)
+	return "/stub/" + skillName + "/SKILL.md", nil
+}
+func (s *stubRecordingSyncer) UnsyncSkill(skillName string) error {
+	s.workflow = ""
+	s.docs = nil
+	return nil
+}
+
+func TestManager_UpgradeFailureRollsBackSyncersAndPreservesStore(t *testing.T) {
+	ctx := context.Background()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+
+	realSyncer, err := NewAgentsClientSyncer(agentsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSyncer := &stubRecordingSyncer{id: ClientID("stub")}
+
+	mgr, err := NewManager(
+		WithHomeDir(skrunHome),
+		WithSyncers(realSyncer, secondSyncer),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
+	basePkg, err := LoadPackageFromDir(mediaKitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Pkg := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit v1\n",
+		Docs:     []SkillDocFile{{RelPath: "references/v1.md", Content: []byte("v1-doc")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr.Install(ctx, v1Pkg, InstallOptions{}); err != nil {
+		t.Fatalf("v1 install failed: %v", err)
+	}
+
+	// Case 1: second syncer fails during upgrade -> first syncer rolls back to v1 and store keeps v1.
+	secondSyncer.failNext = true
+	v2Pkg := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit v2\n",
+		Docs:     []SkillDocFile{{RelPath: "references/v2.md", Content: []byte("v2-doc")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr.Install(ctx, v2Pkg, InstallOptions{}); err == nil {
+		t.Fatal("expected upgrade error when second syncer fails, got nil")
+	}
+
+	syncedWF, err := os.ReadFile(filepath.Join(agentsDir, "media-kit", WorkflowFilename))
+	if err != nil {
+		t.Fatalf("read synced SKILL.md after rollback: %v", err)
+	}
+	if string(syncedWF) != "# Media Kit v1\n" {
+		t.Errorf("synced SKILL.md = %q, want v1 rolled back", string(syncedWF))
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit", "references", "v1.md")); err != nil {
+		t.Errorf("expected references/v1.md restored after rollback: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "media-kit", "references", "v2.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected references/v2.md cleaned up after rollback")
+	}
+
+	// Case 2: persistence fails during staging (invalid doc path bypassing a lenient syncer) ->
+	// both syncer and local store stay on v1.
+	lenientSyncer := &stubRecordingSyncer{id: ClientID("lenient")}
+	mgr2, err := NewManager(
+		WithHomeDir(filepath.Join(t.TempDir(), ".skrun")),
+		WithSyncers(lenientSyncer),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr2.Install(ctx, v1Pkg, InstallOptions{}); err != nil {
+		t.Fatalf("v1 install on mgr2 failed: %v", err)
+	}
+	badUpgrade := &SkillPackage{
+		Spec:     basePkg.Spec,
+		Workflow: "# Media Kit broken\n",
+		Docs:     []SkillDocFile{{RelPath: "../escape.md", Content: []byte("evil")}},
+		RawSpec:  basePkg.RawSpec,
+		Source:   basePkg.Source,
+	}
+	if _, err := mgr2.Install(ctx, badUpgrade, InstallOptions{}); err == nil {
+		t.Fatal("expected staging failure for invalid doc path, got nil")
+	}
+	if lenientSyncer.workflow != "# Media Kit v1\n" {
+		t.Errorf("lenientSyncer workflow = %q, want rolled back v1", lenientSyncer.workflow)
+	}
+	stored, err := mgr2.GetInstalled(ctx, "media-kit")
+	if err != nil {
+		t.Fatalf("GetInstalled after failed upgrade: %v", err)
+	}
+	if stored.Package.Workflow != "# Media Kit v1\n" {
+		t.Errorf("stored workflow = %q, want intact v1", stored.Package.Workflow)
+	}
+}

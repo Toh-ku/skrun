@@ -292,10 +292,7 @@ func (b *DockerBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req Exe
 
 	execCtx := ctx
 	var cancel context.CancelFunc
-	timeout := req.Timeout
-	if timeout <= 0 && skill.Permissions.TimeoutSec > 0 {
-		timeout = time.Duration(skill.Permissions.TimeoutSec) * time.Second
-	}
+	timeout := effectiveExecTimeout(skill, req.Timeout)
 	if timeout > 0 {
 		execCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -350,10 +347,24 @@ func (b *DockerBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req Exe
 	}, nil
 }
 
+// effectiveExecTimeout resolves the per-call execution timeout per ADR-0018:
+// skill.Permissions.TimeoutSec acts as the upper bound; callers may tighten it
+// with a shorter positive requested timeout, but cannot exceed it.
+func effectiveExecTimeout(skill *spec.SkillSpec, requested time.Duration) time.Duration {
+	if skill != nil && skill.Permissions.TimeoutSec > 0 {
+		skillTimeout := time.Duration(skill.Permissions.TimeoutSec) * time.Second
+		if requested > 0 && requested < skillTimeout {
+			return requested
+		}
+		return skillTimeout
+	}
+	return requested
+}
+
 // sanitizeExecArgs validates host absolute path arguments per ADR-0016:
 //   - Relative paths and container POSIX paths (e.g. /workspace/..., /dev/stdout) pass through.
-//   - Host paths under absWorkspace are validated via ResolveWorkspacePath (including symlink checks)
-//     and rewritten to their POSIX /workspace/... container path.
+//   - Host paths under absWorkspace (both standalone and `--flag=<path>` forms) are validated via
+//     ResolveWorkspacePath (including symlink checks) and rewritten to POSIX /workspace/... paths.
 //   - Host Windows drive/UNC paths outside absWorkspace (or when workspace is none) are rejected.
 func sanitizeExecArgs(args []string, absWorkspace string, wsAccess spec.WorkspaceAccess) ([]string, error) {
 	if len(args) == 0 {
@@ -365,33 +376,50 @@ func sanitizeExecArgs(args []string, absWorkspace string, wsAccess spec.Workspac
 			return nil, fmt.Errorf("args[%d] must not contain NUL byte", i)
 		}
 
-		// Map host paths residing within absWorkspace into /workspace/... after symlink checks.
-		if wsAccess != spec.WorkspaceNone && absWorkspace != "" {
-			if rel, ok := matchHostWorkspacePrefix(absWorkspace, arg); ok {
-				if rel == "" {
-					out[i] = ContainerWorkspaceDir
-					continue
-				}
-				_, containerPath, err := ResolveWorkspacePath(absWorkspace, rel)
+		if strings.HasPrefix(arg, "-") {
+			if flag, val, hasEq := strings.Cut(arg, "="); hasEq && val != "" {
+				sanitizedVal, err := sanitizeSinglePathValue(val, absWorkspace, wsAccess)
 				if err != nil {
 					return nil, err
 				}
-				out[i] = containerPath
+				out[i] = flag + "=" + sanitizedVal
 				continue
 			}
 		}
 
-		// Block explicit Windows drive-letter or UNC paths that did not match the authorized workspace.
-		if isWindowsHostPath(arg) {
-			if wsAccess == spec.WorkspaceNone {
-				return nil, fmt.Errorf("host absolute path %q is not allowed when workspace access is %q", arg, spec.WorkspaceNone)
-			}
-			return nil, fmt.Errorf("host absolute path escapes workspace boundary: %q", arg)
+		sanitized, err := sanitizeSinglePathValue(arg, absWorkspace, wsAccess)
+		if err != nil {
+			return nil, err
 		}
-
-		out[i] = arg
+		out[i] = sanitized
 	}
 	return out, nil
+}
+
+func sanitizeSinglePathValue(val, absWorkspace string, wsAccess spec.WorkspaceAccess) (string, error) {
+	// Map host paths residing within absWorkspace into /workspace/... after symlink checks.
+	if wsAccess != spec.WorkspaceNone && absWorkspace != "" {
+		if rel, ok := matchHostWorkspacePrefix(absWorkspace, val); ok {
+			if rel == "" {
+				return ContainerWorkspaceDir, nil
+			}
+			_, containerPath, err := ResolveWorkspacePath(absWorkspace, rel)
+			if err != nil {
+				return "", err
+			}
+			return containerPath, nil
+		}
+	}
+
+	// Block explicit Windows drive-letter or UNC paths that did not match the authorized workspace.
+	if isWindowsHostPath(val) {
+		if wsAccess == spec.WorkspaceNone {
+			return "", fmt.Errorf("host absolute path %q is not allowed when workspace access is %q", val, spec.WorkspaceNone)
+		}
+		return "", fmt.Errorf("host absolute path escapes workspace boundary: %q", val)
+	}
+
+	return val, nil
 }
 
 func matchHostWorkspacePrefix(absWorkspace, arg string) (string, bool) {
@@ -415,7 +443,7 @@ func isWindowsHostPath(arg string) bool {
 		return true
 	}
 	if len(arg) >= 2 && ((arg[0] >= 'a' && arg[0] <= 'z') || (arg[0] >= 'A' && arg[0] <= 'Z')) && arg[1] == ':' {
-		return true
+		return len(arg) == 2 || arg[2] == '\\' || arg[2] == '/'
 	}
 	return false
 }

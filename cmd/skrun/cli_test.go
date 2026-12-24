@@ -251,6 +251,20 @@ func TestCLI_InstallListExecRemoveWorkflow(t *testing.T) {
 		t.Errorf("Args = %#v, want %#v", backend.lastReq.Args, wantArgs)
 	}
 
+	// 4a. CLI --timeout above skill permissions.timeout_sec is clamped per ADR-0018.
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{
+		"exec", "--workspace", customWS, "--timeout", "2h",
+		"media-kit", "--", "ffprobe", "clips/demo.mp4",
+	}); code != 0 {
+		t.Fatalf("exec with large timeout failed (code=%d): stderr=%s", code, stderr.String())
+	}
+	wantClamped := time.Duration(spec.DefaultTimeoutSec) * time.Second
+	if backend.lastReq.Timeout != wantClamped {
+		t.Errorf("clamped Timeout = %v, want %v", backend.lastReq.Timeout, wantClamped)
+	}
+
 	// 4b. `skrun exec <skill>` prints allowed entrypoints and exits 0; disallowed entrypoint exits 1.
 	stdout.Reset()
 	stderr.Reset()

@@ -224,8 +224,10 @@ func validateEntrypoints(entrypoints []string) error {
 		if strings.ContainsAny(ep, " \t\r\n\x00\\") {
 			return fmt.Errorf("invalid entrypoint %q: must not contain whitespace, backslashes, or NUL bytes", ep)
 		}
-		if strings.Contains(ep, "..") {
-			return fmt.Errorf("invalid entrypoint %q: path traversal ('..') is forbidden", ep)
+		for _, seg := range strings.Split(ep, "/") {
+			if seg == ".." {
+				return fmt.Errorf("invalid entrypoint %q: path traversal ('..') is forbidden", ep)
+			}
 		}
 		if isForbiddenShellEntrypoint(ep) {
 			return fmt.Errorf("entrypoint %q is forbidden: raw shell binaries cannot be declared as skill entrypoints", ep)
@@ -286,7 +288,7 @@ func validatePermissions(p *Permissions) error {
 		return fmt.Errorf("permissions.memory_mb must be between 1 and %d, got %d", MaxMemoryMB, p.MemoryMB)
 	}
 	if math.IsNaN(p.CPUs) || math.IsInf(p.CPUs, 0) || p.CPUs < 0 || p.CPUs > MaxCPUs {
-		return fmt.Errorf("permissions.cpus must be between 0 and %.0f, got %v", MaxCPUs, p.CPUs)
+		return fmt.Errorf("permissions.cpus must be > 0 and <= %.0f, got %v", MaxCPUs, p.CPUs)
 	}
 	if p.TmpfsMB < 0 || p.TmpfsMB > MaxTmpfsMB {
 		return fmt.Errorf("permissions.tmpfs_mb must be between 1 and %d, got %d", MaxTmpfsMB, p.TmpfsMB)

@@ -87,6 +87,23 @@ entrypoints:
 		}
 	})
 
+	t.Run("accepts entrypoint filenames containing double dots without path traversal", func(t *testing.T) {
+		raw := `
+name: dot-tool
+image: alpine:3.20
+entrypoints:
+  - tool..v2
+  - /usr/local/bin/my..tool
+`
+		s, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed for benign '..' in filename: %v", err)
+		}
+		if len(s.Entrypoints) != 2 {
+			t.Fatalf("Entrypoints = %v, want 2", s.Entrypoints)
+		}
+	})
+
 	t.Run("accepts custom sandbox resource limits within ADR-0018 caps", func(t *testing.T) {
 		raw := `
 name: heavy-renderer
@@ -237,6 +254,15 @@ entrypoints: ["../bin/tool"]
 			wantSub: "path traversal",
 		},
 		{
+			name: "entrypoint with inner path traversal segment rejected",
+			yaml: `
+name: inner-trav-ep
+image: alpine:3.20
+entrypoints: ["/usr/../bin/tool"]
+`,
+			wantSub: "path traversal",
+		},
+		{
 			name: "entrypoint with whitespace rejected",
 			yaml: `
 name: space-ep
@@ -288,6 +314,28 @@ permissions:
   secrets: ["lowercase_key"]
 `,
 			wantSub: "invalid secret name",
+		},
+		{
+			name: "cpus negative rejected with clear range message",
+			yaml: `
+name: demo
+image: alpine:3.20
+entrypoints: ["echo"]
+permissions:
+  cpus: -1
+`,
+			wantSub: "permissions.cpus must be > 0 and <= 16",
+		},
+		{
+			name: "cpus above ADR-0018 cap rejected",
+			yaml: `
+name: demo
+image: alpine:3.20
+entrypoints: ["echo"]
+permissions:
+  cpus: 32
+`,
+			wantSub: "permissions.cpus must be > 0 and <= 16",
 		},
 		{
 			name: "memory_mb above ADR-0018 cap rejected",
