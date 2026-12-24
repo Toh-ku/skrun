@@ -17,14 +17,12 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: mode
+  - type: input
+    id: entrypoints
     attributes:
-      label: 预期接入模式
-      options:
-        - "mode: command（结构化 argv 命令模板）"
-        - "mode: mcp-stdio（上游 MCP Server 容器透传）"
-        - "待讨论"
+      label: 入口命令白名单 (`entrypoints`)
+      description: 列出容器内允许执行的非 Shell 可执行文件（禁止 sh/bash/pwsh）
+      placeholder: 例如：ffprobe, ffmpeg 或 om, ffmpeg, ffprobe
     validations:
       required: true
 

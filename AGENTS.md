@@ -11,8 +11,8 @@
 核心设计原则（不可违背）：
 1. **单二进制与零 CGO 优先**：避免引入必须依赖 CGO 的第三方库（例如 SQLite 优先选用 `modernc.org/sqlite`），确保 `GOOS=windows/darwin/linux` 交叉编译顺畅。
 2. **默认最小权限（Secure by Default）**：未声明即拒绝——网络默认 `none`，工作区默认不挂载，容器默认 `CapDrop: ["ALL"]`、只读根文件系统与内存/CPU 限额。
-3. **控制面与数据面分离**：绝不通过 MCP / JSON-RPC Base64 传输大文件；本地走受控 `Bind Mount`，所有 `type: file` 入参必须在 Go 侧通过 `runtime.ResolveWorkspacePath` 校验。
-4. **工作流 0 损失**：不仅暴露容器内 Tools，必须保留并同步 `SKILL.md` 工作流（通过本地客户端同步与 MCP Resources/Prompts）。
+3. **控制面与数据面分离**：绝不通过 MCP / JSON-RPC Base64 传输大文件；本地走受控 `Bind Mount`，宿主机绝对路径入参必须在 Go 侧通过 `runtime.ResolveWorkspacePath` 校验或拦截。
+4. **工作流 0 损失**：不仅暴露容器内执行入口，必须保留并同步 `SKILL.md` 及 `references/`/`assets/` 静态文档资产（通过本地客户端清单化同步与 MCP Resources/Prompts）。
 
 ---
 
@@ -39,9 +39,9 @@
 - **跨平台路径**：宿主机路径使用 `filepath` 处理，映射进容器后**一律转换为 POSIX 路径**（`/workspace/...`）。
 
 ### 安全红线
-- **禁止绕过路径校验**：所有传入容器的宿主机路径必须经过 `ResolveWorkspacePath`（以及后续符号链接越界检查）。
+- **禁止绕过路径校验**：所有传入容器的宿主机路径必须经过 `ResolveWorkspacePath`（以及符号链接越界检查）；禁止向 `~/.agents/skills/` 同步符号链接或可执行文件。
 - **禁止日志打印密钥**：审计日志（`internal/audit`）与错误日志绝不能记录环境变量中的 Secret 明文。
-- **命令模板防注入**：`command` 模板必须按 `argv` 数组逐项渲染，**禁止**拼接成 `sh -c "..."` 执行用户输入。
+- **命令防注入**：仅允许执行 `skill.yaml` `entrypoints` 白名单中的非 Shell 入口，并按原始 `argv` 数组直接传给 `ContainerExec`，**禁止**声明裸 Shell 入口或拼接 `sh -c "..."` 执行用户输入。
 
 ---
 
