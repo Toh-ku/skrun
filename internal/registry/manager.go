@@ -198,7 +198,7 @@ func (m *Manager) EnableClientSync(ctx context.Context, id ClientID, displayName
 	var syncedNames []string
 	for _, item := range installed {
 		name := item.Package.Spec.Name
-		syncedPath, serr := syncer.SyncSkill(name, item.Package.Workflow, force)
+		syncedPath, serr := syncer.SyncSkill(name, item.Package.Workflow, item.Package.Docs, force)
 		if serr != nil {
 			for _, prev := range syncedNames {
 				_ = syncer.UnsyncSkill(prev)
@@ -358,7 +358,7 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 	synced := make([]SyncedTarget, 0, len(m.syncers))
 	syncedAdapters := make([]ClientSyncer, 0, len(m.syncers))
 	for _, syncer := range m.syncers {
-		syncedPath, syncErr := syncer.SyncSkill(name, pkg.Workflow, opts.Force)
+		syncedPath, syncErr := syncer.SyncSkill(name, pkg.Workflow, pkg.Docs, opts.Force)
 		if syncErr != nil {
 			for _, prev := range syncedAdapters {
 				_ = prev.UnsyncSkill(name)
@@ -421,6 +421,13 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 		}
 		return nil, fmt.Errorf("persist %s: %w", WorkflowFilename, err)
 	}
+	if err := persistStaticDocAssets(installDir, pkg.Docs); err != nil {
+		if !previouslyInstalled {
+			_ = os.RemoveAll(installDir)
+			rollbackSyncers(syncedAdapters, name)
+		}
+		return nil, fmt.Errorf("persist static doc assets: %w", err)
+	}
 	if err := writeFileAtomic(filepath.Join(installDir, installMetaFilename), append(metaBytes, '\n'), 0o644); err != nil {
 		if !previouslyInstalled {
 			_ = os.RemoveAll(installDir)
@@ -433,6 +440,7 @@ func (m *Manager) Install(ctx context.Context, pkg *SkillPackage, opts InstallOp
 		Package: &SkillPackage{
 			Spec:     pkg.Spec,
 			Workflow: pkg.Workflow,
+			Docs:     pkg.Docs,
 			RawSpec:  manifestBytes,
 			Source:   source,
 		},
@@ -556,4 +564,25 @@ func rollbackSyncers(syncers []ClientSyncer, name string) {
 	for _, s := range syncers {
 		_ = s.UnsyncSkill(name)
 	}
+}
+
+func persistStaticDocAssets(installDir string, docs []SkillDocFile) error {
+	for _, dirName := range allowedDocAssetDirs {
+		if err := os.RemoveAll(filepath.Join(installDir, dirName)); err != nil {
+			return fmt.Errorf("clean %s: %w", dirName, err)
+		}
+	}
+	for _, doc := range docs {
+		if err := validateDocRelPath(doc.RelPath); err != nil {
+			return err
+		}
+		destPath := filepath.Join(installDir, filepath.FromSlash(doc.RelPath))
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return fmt.Errorf("create dir for %q: %w", doc.RelPath, err)
+		}
+		if err := writeFileAtomic(destPath, doc.Content, 0o644); err != nil {
+			return fmt.Errorf("write %q: %w", doc.RelPath, err)
+		}
+	}
+	return nil
 }

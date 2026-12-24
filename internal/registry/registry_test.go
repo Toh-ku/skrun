@@ -275,3 +275,175 @@ func TestDefaultDirectories(t *testing.T) {
 		t.Errorf("DefaultAgentsSkillsDir() = %q, want suffix %q", defaultAgents, wantSuffix)
 	}
 }
+
+func TestManager_FullDocsSyncUpgradeCleanupAndExclusions(t *testing.T) {
+	ctx := context.Background()
+	skrunHome := filepath.Join(t.TempDir(), ".skrun")
+	agentsSkillsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	srcDir := filepath.Join(t.TempDir(), "motion-kit")
+
+	// Build a multi-doc skill package with allowed (references/, assets/) and disallowed (scripts/, bin/, Dockerfile) files.
+	writeTestFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeTestFile("skill.yaml", `
+name: motion-kit
+version: 1.0.0
+image: alpine:3.20
+tools:
+  - name: render
+    command: ["echo", "ok"]
+`)
+	writeTestFile("SKILL.md", "# Motion Kit\nRead references/director.md.\n")
+	writeTestFile("references/director.md", "# Director Guide\n")
+	writeTestFile("references/library/kinetic.md", "# Kinetic Grammar\n")
+	writeTestFile("assets/palette.txt", "#ff0000\n")
+	writeTestFile("scripts/host-helper.sh", "#!/bin/sh\necho never-sync\n")
+	writeTestFile("bin/om", "#!/bin/sh\necho never-sync\n")
+	writeTestFile("Dockerfile", "FROM alpine:3.20\n")
+
+	mgr, err := NewManager(
+		WithHomeDir(skrunHome),
+		WithAgentsSkillsDir(agentsSkillsDir),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	installed, err := mgr.InstallFromPath(ctx, srcDir, InstallOptions{})
+	if err != nil {
+		t.Fatalf("InstallFromPath failed: %v", err)
+	}
+	if len(installed.Package.Docs) != 3 {
+		t.Fatalf("len(Docs) = %d, want 3 (%+v)", len(installed.Package.Docs), installed.Package.Docs)
+	}
+
+	syncedRoot := filepath.Join(agentsSkillsDir, "motion-kit")
+	for _, wantRel := range []string{
+		"SKILL.md",
+		"references/director.md",
+		"references/library/kinetic.md",
+		"assets/palette.txt",
+	} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(wantRel))); err != nil {
+			t.Errorf("expected synced doc %q to exist: %v", wantRel, err)
+		}
+	}
+	// Non-whitelisted files must NEVER be synced to ~/.agents/skills.
+	for _, forbidden := range []string{"skill.yaml", "Dockerfile", "scripts/host-helper.sh", "bin/om"} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(forbidden))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("disallowed file %q must not be synced to client dir", forbidden)
+		}
+	}
+
+	// Verify local state store persists docs too (so GetInstalled / EnableClientSync work offline).
+	reloaded, err := mgr.GetInstalled(ctx, "motion-kit")
+	if err != nil {
+		t.Fatalf("GetInstalled failed: %v", err)
+	}
+	if len(reloaded.Package.Docs) != 3 {
+		t.Errorf("reloaded Docs len = %d, want 3", len(reloaded.Package.Docs))
+	}
+
+	// Place an extra user-authored file inside syncedRoot to verify upgrade/uninstall never deletes it.
+	userNote := filepath.Join(syncedRoot, "my-notes.md")
+	if err := os.WriteFile(userNote, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade: remove references/library/kinetic.md and add references/rhythm.md.
+	if err := os.Remove(filepath.Join(srcDir, "references", "library", "kinetic.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile("references/rhythm.md", "# Rhythm Guide\n")
+
+	if _, err := mgr.InstallFromPath(ctx, srcDir, InstallOptions{}); err != nil {
+		t.Fatalf("upgrade InstallFromPath failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "rhythm.md")); err != nil {
+		t.Errorf("expected new doc references/rhythm.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "library", "kinetic.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected stale doc references/library/kinetic.md to be removed on upgrade")
+	}
+	if _, err := os.Stat(filepath.Join(syncedRoot, "references", "library")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected empty subdir references/library to be pruned on upgrade")
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Errorf("expected user note to survive upgrade: %v", err)
+	}
+
+	// Uninstall cleans all managed files and empty subdirs, preserving userNote.
+	if err := mgr.Uninstall(ctx, "motion-kit"); err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	for _, removed := range []string{"SKILL.md", "references/director.md", "references/rhythm.md", "assets/palette.txt", ".skrun-managed", "references", "assets"} {
+		if _, err := os.Stat(filepath.Join(syncedRoot, filepath.FromSlash(removed))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %q to be cleaned on uninstall", removed)
+		}
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Errorf("expected user note to survive uninstall: %v", err)
+	}
+}
+
+func TestSyncer_LegacyManagedMarkerCompatibility(t *testing.T) {
+	agentsDir := filepath.Join(t.TempDir(), ".agents", "skills")
+	skillDir := filepath.Join(agentsDir, "legacy-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, WorkflowFilename), []byte("# Old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy 2-line .skrun-managed marker without file= lines.
+	if err := os.WriteFile(filepath.Join(skillDir, managedMarkerFilename), []byte("managed-by=skrun\nskill=legacy-skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	syncer, err := NewAgentsClientSyncer(agentsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade succeeds without --force and adds references/.
+	if _, err := syncer.SyncSkill("legacy-skill", "# New\n", []SkillDocFile{
+		{RelPath: "references/guide.md", Content: []byte("# Guide\n")},
+	}, false); err != nil {
+		t.Fatalf("SyncSkill upgrade over legacy marker failed: %v", err)
+	}
+	if err := syncer.UnsyncSkill("legacy-skill"); err != nil {
+		t.Fatalf("UnsyncSkill failed: %v", err)
+	}
+	if _, err := os.Stat(skillDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected legacy-skill directory to be completely removed, err=%v", err)
+	}
+}
+
+func TestSyncer_RejectsInvalidDocPaths(t *testing.T) {
+	syncer, err := NewAgentsClientSyncer(filepath.Join(t.TempDir(), ".agents", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPaths := []string{
+		"../escape.md",
+		"references/../escape.md",
+		"scripts/run.sh",
+		"bin/om",
+		"/etc/passwd",
+		"references\\win.md",
+	}
+	for _, p := range badPaths {
+		if _, err := syncer.SyncSkill("demo", "# Demo\n", []SkillDocFile{{RelPath: p, Content: []byte("x")}}, true); err == nil {
+			t.Errorf("expected error for invalid doc path %q, got nil", p)
+		}
+	}
+}

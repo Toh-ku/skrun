@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -41,13 +43,14 @@ type SyncedTarget struct {
 	Path   string   `json:"path"`
 }
 
-// ClientSyncer synchronizes and removes SKILL.md workflow files for a local agent root.
+// ClientSyncer synchronizes and removes SKILL.md workflow and static doc assets
+// (references/, assets/) for a local agent root per ADR-0005 and ADR-0017.
 type ClientSyncer interface {
 	ID() ClientID
 	DisplayName() string
 	SkillsDir() string
 	Detect() ClientStatus
-	SyncSkill(skillName, workflow string, force bool) (string, error)
+	SyncSkill(skillName, workflow string, docs []SkillDocFile, force bool) (string, error)
 	UnsyncSkill(skillName string) error
 }
 
@@ -128,9 +131,11 @@ func (s *DirClientSyncer) Detect() ClientStatus {
 	}
 }
 
-// SyncSkill writes `<skillsDir>/<skillName>/SKILL.md` together with a `.skrun-managed`
-// ownership marker. It refuses to overwrite an existing unmanaged SKILL.md unless force is true.
-func (s *DirClientSyncer) SyncSkill(skillName, workflow string, force bool) (string, error) {
+// SyncSkill writes `<skillsDir>/<skillName>/SKILL.md` and optional static doc assets
+// (`references/`, `assets/`) with mode 0644 together with a `.skrun-managed` manifest
+// (ADR-0005, ADR-0017). It refuses to overwrite existing unmanaged files unless force is true,
+// and cleans up stale managed files removed during upgrades.
+func (s *DirClientSyncer) SyncSkill(skillName, workflow string, docs []SkillDocFile, force bool) (string, error) {
 	skillDir, err := s.resolveSkillDir(skillName)
 	if err != nil {
 		return "", err
@@ -139,13 +144,71 @@ func (s *DirClientSyncer) SyncSkill(skillName, workflow string, force bool) (str
 		return "", fmt.Errorf("workflow content for skill %q must not be empty", skillName)
 	}
 
+	// Validate and deduplicate requested doc asset paths up front before touching disk.
+	sortedDocs := make([]SkillDocFile, 0, len(docs))
+	seenDocs := make(map[string]struct{}, len(docs))
+	for _, doc := range docs {
+		if err := validateDocRelPath(doc.RelPath); err != nil {
+			return "", fmt.Errorf("skill %q doc asset: %w", skillName, err)
+		}
+		if _, dup := seenDocs[doc.RelPath]; dup {
+			return "", fmt.Errorf("skill %q has duplicate doc asset %q", skillName, doc.RelPath)
+		}
+		seenDocs[doc.RelPath] = struct{}{}
+		sortedDocs = append(sortedDocs, doc)
+	}
+	sort.Slice(sortedDocs, func(i, j int) bool {
+		return sortedDocs[i].RelPath < sortedDocs[j].RelPath
+	})
+
 	workflowPath := filepath.Join(skillDir, WorkflowFilename)
 	markerPath := filepath.Join(skillDir, managedMarkerFilename)
 
-	_, wfErr := os.Stat(workflowPath)
-	_, mkErr := os.Stat(markerPath)
-	if wfErr == nil && errors.Is(mkErr, os.ErrNotExist) && !force {
-		return "", fmt.Errorf("%w at %q (pass --force to overwrite)", ErrUnmanagedSkillExists, workflowPath)
+	// Reject symlinked skillDir itself.
+	if info, err := os.Lstat(skillDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("synced skill directory %q must not be a symlink", skillDir)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("synced skill path %q is not a directory", skillDir)
+		}
+	}
+
+	var prevManaged []string
+	markerInfo, mkErr := os.Lstat(markerPath)
+	if mkErr == nil {
+		if markerInfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("ownership marker %q must not be a symlink", markerPath)
+		}
+		rawMarker, rerr := os.ReadFile(markerPath)
+		if rerr != nil {
+			return "", fmt.Errorf("read ownership marker %q: %w", markerPath, rerr)
+		}
+		prevManaged = parseManagedManifest(rawMarker)
+	} else if errors.Is(mkErr, os.ErrNotExist) {
+		if !force {
+			if _, wfErr := os.Lstat(workflowPath); wfErr == nil {
+				return "", fmt.Errorf("%w at %q (pass --force to overwrite)", ErrUnmanagedSkillExists, workflowPath)
+			}
+			for _, doc := range sortedDocs {
+				targetPath := filepath.Join(skillDir, filepath.FromSlash(doc.RelPath))
+				if _, derr := os.Lstat(targetPath); derr == nil {
+					return "", fmt.Errorf("%w at %q (pass --force to overwrite)", ErrUnmanagedSkillExists, targetPath)
+				}
+			}
+		}
+	} else {
+		return "", fmt.Errorf("stat ownership marker %q: %w", markerPath, mkErr)
+	}
+
+	// Verify no symlinks exist along any target relative path before writing.
+	if err := ensureNoSymlinkPath(skillDir, WorkflowFilename); err != nil {
+		return "", err
+	}
+	for _, doc := range sortedDocs {
+		if err := ensureNoSymlinkPath(skillDir, doc.RelPath); err != nil {
+			return "", err
+		}
 	}
 
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
@@ -156,16 +219,45 @@ func (s *DirClientSyncer) SyncSkill(skillName, workflow string, force bool) (str
 		return "", fmt.Errorf("write synced %s to %q: %w", WorkflowFilename, workflowPath, err)
 	}
 
-	markerContent := fmt.Sprintf("managed-by=skrun\nskill=%s\n", skillName)
+	newManaged := make([]string, 0, 1+len(sortedDocs))
+	newManaged = append(newManaged, WorkflowFilename)
+	newManagedSet := map[string]struct{}{WorkflowFilename: {}}
+
+	for _, doc := range sortedDocs {
+		destPath := filepath.Join(skillDir, filepath.FromSlash(doc.RelPath))
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return "", fmt.Errorf("create synced doc directory for %q: %w", doc.RelPath, err)
+		}
+		if err := writeFileAtomic(destPath, doc.Content, 0o644); err != nil {
+			return "", fmt.Errorf("write synced doc %q: %w", doc.RelPath, err)
+		}
+		newManaged = append(newManaged, doc.RelPath)
+		newManagedSet[doc.RelPath] = struct{}{}
+	}
+
+	markerContent := formatManagedManifest(skillName, newManaged)
 	if err := writeFileAtomic(markerPath, []byte(markerContent), 0o644); err != nil {
 		return "", fmt.Errorf("write ownership marker %q: %w", markerPath, err)
+	}
+
+	// Remove stale files from prior managed versions that are no longer part of this package.
+	for _, oldRel := range prevManaged {
+		if _, keep := newManagedSet[oldRel]; keep {
+			continue
+		}
+		oldPath, perr := resolveManagedTargetPath(skillDir, oldRel)
+		if perr != nil {
+			continue
+		}
+		_ = os.Remove(oldPath)
+		pruneEmptyParents(filepath.Dir(oldPath), skillDir)
 	}
 
 	return workflowPath, nil
 }
 
-// UnsyncSkill removes a skrun-managed SKILL.md and ownership marker, cleaning up the
-// skill subdirectory only if it is empty. Unmanaged skills are never deleted.
+// UnsyncSkill removes all skrun-managed files recorded in `.skrun-managed` and prunes
+// empty subdirectories, cleaning up the skill folder only if empty. Unmanaged files are never deleted.
 func (s *DirClientSyncer) UnsyncSkill(skillName string) error {
 	skillDir, err := s.resolveSkillDir(skillName)
 	if err != nil {
@@ -177,14 +269,26 @@ func (s *DirClientSyncer) UnsyncSkill(skillName string) error {
 	}
 
 	markerPath := filepath.Join(skillDir, managedMarkerFilename)
-	if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("refusing to remove %q: %w", skillDir, ErrUnmanagedSkillExists)
+	rawMarker, err := os.ReadFile(markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("refusing to remove %q: %w", skillDir, ErrUnmanagedSkillExists)
+		}
+		return fmt.Errorf("read ownership marker %q: %w", markerPath, err)
 	}
 
-	workflowPath := filepath.Join(skillDir, WorkflowFilename)
-	if err := os.Remove(workflowPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove synced workflow %q: %w", workflowPath, err)
+	managedFiles := parseManagedManifest(rawMarker)
+	for _, rel := range managedFiles {
+		targetPath, perr := resolveManagedTargetPath(skillDir, rel)
+		if perr != nil {
+			continue
+		}
+		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove synced file %q: %w", targetPath, err)
+		}
+		pruneEmptyParents(filepath.Dir(targetPath), skillDir)
 	}
+
 	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove ownership marker %q: %w", markerPath, err)
 	}
@@ -195,6 +299,101 @@ func (s *DirClientSyncer) UnsyncSkill(skillName string) error {
 		_ = os.Remove(skillDir)
 	}
 	return nil
+}
+
+func formatManagedManifest(skillName string, files []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "managed-by=skrun\nskill=%s\n", skillName)
+	for _, rel := range files {
+		fmt.Fprintf(&b, "file=%s\n", rel)
+	}
+	return b.String()
+}
+
+// parseManagedManifest reads relative file paths from `.skrun-managed`.
+// Legacy markers without `file=` entries default to managing only SKILL.md.
+func parseManagedManifest(raw []byte) []string {
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	var files []string
+	seen := make(map[string]struct{})
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "file=") {
+			continue
+		}
+		rel := strings.TrimPrefix(line, "file=")
+		if err := validateManagedRelPath(rel); err != nil {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		seen[rel] = struct{}{}
+		files = append(files, rel)
+	}
+	if len(files) == 0 {
+		return []string{WorkflowFilename}
+	}
+	sort.Strings(files)
+	return files
+}
+
+func validateManagedRelPath(rel string) error {
+	if rel == WorkflowFilename {
+		return nil
+	}
+	return validateDocRelPath(rel)
+}
+
+func resolveManagedTargetPath(skillDir, rel string) (string, error) {
+	if err := validateManagedRelPath(rel); err != nil {
+		return "", err
+	}
+	joined := filepath.Clean(filepath.Join(skillDir, filepath.FromSlash(rel)))
+	check, err := filepath.Rel(skillDir, joined)
+	if err != nil || check == "." || check == ".." || strings.HasPrefix(check, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("managed path %q escapes skill directory", rel)
+	}
+	return joined, nil
+}
+
+func ensureNoSymlinkPath(skillDir, rel string) error {
+	cleaned := path.Clean(rel)
+	parts := strings.Split(cleaned, "/")
+	curr := skillDir
+	for _, part := range parts {
+		curr = filepath.Join(curr, part)
+		info, err := os.Lstat(curr)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat %q: %w", curr, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to sync across symlink %q", curr)
+		}
+	}
+	return nil
+}
+
+func pruneEmptyParents(dir, stopAt string) {
+	stopClean := filepath.Clean(stopAt)
+	curr := filepath.Clean(dir)
+	for curr != stopClean && curr != "." && curr != string(filepath.Separator) {
+		rel, err := filepath.Rel(stopClean, curr)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return
+		}
+		entries, err := os.ReadDir(curr)
+		if err != nil || len(entries) != 0 {
+			return
+		}
+		if err := os.Remove(curr); err != nil {
+			return
+		}
+		curr = filepath.Dir(curr)
+	}
 }
 
 func (s *DirClientSyncer) resolveSkillDir(skillName string) (string, error) {
