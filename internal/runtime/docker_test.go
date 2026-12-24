@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -321,6 +322,9 @@ func sampleMediaSkill() *spec.SkillSpec {
 name: media-kit
 version: 1.0.0
 image: jrottenberg/ffmpeg:6-alpine
+entrypoints:
+  - ffprobe
+  - ffmpeg
 permissions:
   network: none
   workspace: ro
@@ -328,17 +332,6 @@ permissions:
     - MEDIA_API_KEY
   memory_mb: 256
   cpus: 1.5
-tools:
-  - name: probe
-    inputs:
-      input:
-        type: file
-        access: ro
-        required: true
-    command:
-      - ffprobe
-      - -i
-      - /workspace/{{.input}}
 `))
 	if err != nil {
 		panic(err)
@@ -377,9 +370,9 @@ func TestDockerBackend_SandboxSecurityAndStdCopy(t *testing.T) {
 	ws := t.TempDir()
 	skill := sampleMediaSkill()
 
-	res, err := backend.Invoke(ctx, skill, InvokeRequest{
-		ToolName:     "probe",
-		Args:         map[string]any{"input": "clips/demo.mp4"},
+	res, err := backend.Exec(ctx, skill, ExecRequest{
+		Entrypoint:   "ffprobe",
+		Args:         []string{"-i", filepath.Join(ws, "clips", "demo.mp4")},
 		WorkspaceDir: ws,
 		Secrets: map[string]string{
 			"MEDIA_API_KEY":      "allowed-token",
@@ -387,7 +380,7 @@ func TestDockerBackend_SandboxSecurityAndStdCopy(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("Invoke failed: %v", err)
+		t.Fatalf("Exec failed: %v", err)
 	}
 
 	// 1. Verify stdcopy demultiplexing of stdout, stderr, and non-zero exit code.
@@ -456,13 +449,8 @@ func TestDockerBackend_WarmPoolReuseConcurrencyAndTTL(t *testing.T) {
 	skill, err := spec.Parse([]byte(`
 name: echo-skill
 image: alpine:3.20
-tools:
-  - name: ping
-    inputs:
-      msg:
-        type: string
-        default: "pong"
-    command: ["echo", "{{.msg}}"]
+entrypoints:
+  - echo
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -476,9 +464,9 @@ tools:
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			_, err := backend.Invoke(context.Background(), skill, InvokeRequest{
-				ToolName: "ping",
-				Args:     map[string]any{"msg": fmt.Sprintf("hi-%d", idx)},
+			_, err := backend.Exec(context.Background(), skill, ExecRequest{
+				Entrypoint: "echo",
+				Args:       []string{fmt.Sprintf("hi-%d", idx)},
 			})
 			if err != nil {
 				errs <- err
@@ -488,7 +476,7 @@ tools:
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatalf("concurrent Invoke failed: %v", err)
+		t.Fatalf("concurrent Exec failed: %v", err)
 	}
 
 	if got := atomic.LoadInt64(&fake.createSeq); got != 1 {
@@ -533,12 +521,12 @@ func TestDockerBackend_WorkspaceSwitchAndCrashRecovery(t *testing.T) {
 	ws2 := t.TempDir()
 
 	// Call in ws1 -> creates ctr-1.
-	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
-		ToolName:     "probe",
-		Args:         map[string]any{"input": "a.mp4"},
+	if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+		Entrypoint:   "ffprobe",
+		Args:         []string{"-i", "a.mp4"},
 		WorkspaceDir: ws1,
 	}); err != nil {
-		t.Fatalf("Invoke ws1 failed: %v", err)
+		t.Fatalf("Exec ws1 failed: %v", err)
 	}
 
 	// Simulate ctr-1 crashing unexpectedly -> next call in ws1 must transparently recreate ctr-2.
@@ -546,24 +534,24 @@ func TestDockerBackend_WorkspaceSwitchAndCrashRecovery(t *testing.T) {
 	fake.containers["ctr-1"].running = false
 	fake.mu.Unlock()
 
-	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
-		ToolName:     "probe",
-		Args:         map[string]any{"input": "a.mp4"},
+	if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+		Entrypoint:   "ffprobe",
+		Args:         []string{"-i", "a.mp4"},
 		WorkspaceDir: ws1,
 	}); err != nil {
-		t.Fatalf("Invoke after crash failed: %v", err)
+		t.Fatalf("Exec after crash failed: %v", err)
 	}
 	if got := atomic.LoadInt64(&fake.createSeq); got != 2 {
 		t.Errorf("createSeq after crash recovery = %d, want 2", got)
 	}
 
 	// Switch to ws2 -> fingerprint changes, must evict ctr-2 and create ctr-3 mounted to ws2.
-	if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{
-		ToolName:     "probe",
-		Args:         map[string]any{"input": "b.mp4"},
+	if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+		Entrypoint:   "ffprobe",
+		Args:         []string{"-i", "b.mp4"},
 		WorkspaceDir: ws2,
 	}); err != nil {
-		t.Fatalf("Invoke ws2 failed: %v", err)
+		t.Fatalf("Exec ws2 failed: %v", err)
 	}
 	if got := atomic.LoadInt64(&fake.createSeq); got != 3 {
 		t.Errorf("createSeq after workspace switch = %d, want 3", got)
@@ -579,18 +567,16 @@ func TestDockerBackend_FailClosedAndTimeouts(t *testing.T) {
 		allowlistSkill, err := spec.Parse([]byte(`
 name: api-client
 image: alpine:3.20
+entrypoints: ["echo"]
 permissions:
   network: allowlist
   allowed_domains: ["api.example.com"]
-tools:
-  - name: fetch
-    command: ["echo", "hi"]
 `))
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		_, err = backend.Invoke(context.Background(), allowlistSkill, InvokeRequest{ToolName: "fetch"})
+		_, err = backend.Exec(context.Background(), allowlistSkill, ExecRequest{Entrypoint: "echo", Args: []string{"hi"}})
 		if err == nil || !strings.Contains(err.Error(), "refusing to fall back to unrestricted network") {
 			t.Fatalf("expected fail-closed allowlist error, got: %v", err)
 		}
@@ -612,17 +598,40 @@ tools:
 name: pinned
 image: alpine:3.20
 digest: %s
-tools:
-  - name: run
-    command: ["echo", "ok"]
+entrypoints: ["echo"]
 `, wantDigest)))
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		_, err = backend.Invoke(context.Background(), pinnedSkill, InvokeRequest{ToolName: "run"})
+		_, err = backend.Exec(context.Background(), pinnedSkill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}})
 		if err == nil || !strings.Contains(err.Error(), "digest verification failed") {
 			t.Fatalf("expected digest verification error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects undeclared entrypoint and out-of-workspace Windows host path", func(t *testing.T) {
+		fake := newFakeDockerClient()
+		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false))
+		defer backend.Close()
+
+		skill := sampleMediaSkill()
+		ws := t.TempDir()
+
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint:   "sh",
+			Args:         []string{"-c", "id"},
+			WorkspaceDir: ws,
+		}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("expected entrypoint rejection, got: %v", err)
+		}
+
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint:   "ffprobe",
+			Args:         []string{`Z:\outside\secret.mp4`},
+			WorkspaceDir: ws,
+		}); err == nil || !strings.Contains(err.Error(), "escapes workspace boundary") {
+			t.Fatalf("expected host path escape rejection, got: %v", err)
 		}
 	})
 
@@ -642,13 +651,12 @@ tools:
 		skill, _ := spec.Parse([]byte(`
 name: slow-skill
 image: alpine:3.20
-tools:
-  - name: hang
-    command: ["sleep", "10"]
+entrypoints: ["sleep"]
 `))
-		_, err := backend.Invoke(context.Background(), skill, InvokeRequest{
-			ToolName: "hang",
-			Timeout:  40 * time.Millisecond,
+		_, err := backend.Exec(context.Background(), skill, ExecRequest{
+			Entrypoint: "sleep",
+			Args:       []string{"10"},
+			Timeout:    40 * time.Millisecond,
 		})
 		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
@@ -664,7 +672,7 @@ tools:
 		}
 
 		// Subsequent call creates a clean replacement container.
-		res, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "hang"})
+		res, err := backend.Exec(context.Background(), skill, ExecRequest{Entrypoint: "sleep", Args: []string{"1"}})
 		if err != nil || res.Stdout != "fast-ok" {
 			t.Fatalf("expected clean recovery after timeout eviction: res=%+v err=%v", res, err)
 		}
@@ -681,6 +689,7 @@ tools:
 		skill, err := spec.Parse([]byte(`
 name: heavy-skill
 image: alpine:3.20
+entrypoints: ["echo"]
 permissions:
   memory_mb: 2048
   cpus: 2.0
@@ -688,15 +697,12 @@ permissions:
   shm_mb: 512
   pids_limit: 512
   timeout_sec: 600
-tools:
-  - name: work
-    command: ["echo", "ok"]
 `))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "work"}); err != nil {
-			t.Fatalf("Invoke failed: %v", err)
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}}); err != nil {
+			t.Fatalf("Exec failed: %v", err)
 		}
 
 		fake.mu.Lock()
@@ -717,8 +723,8 @@ tools:
 
 		// Changing ShmMB invalidates the warm-pool fingerprint and recreates the container.
 		skill.Permissions.ShmMB = 1024
-		if _, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "work"}); err != nil {
-			t.Fatalf("Invoke after ShmMB change failed: %v", err)
+		if _, err := backend.Exec(context.Background(), skill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}}); err != nil {
+			t.Fatalf("Exec after ShmMB change failed: %v", err)
 		}
 		if fake.createSeq != 2 {
 			t.Errorf("expected container recreation on ShmMB change, createSeq = %d, want 2", fake.createSeq)

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -86,8 +85,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.cmdInstall(ctx, args[1:])
 	case "list", "ls":
 		return a.cmdList(ctx, args[1:])
-	case "run":
-		return a.cmdRun(ctx, args[1:])
+	case "exec":
+		return a.cmdExec(ctx, args[1:])
 	case "remove", "rm", "uninstall":
 		return a.cmdRemove(ctx, args[1:])
 	case "serve":
@@ -117,10 +116,10 @@ Usage:
 
 Commands:
   doctor     Check local container engine (Docker/Podman/OrbStack) and agent sync setup
-  install    Install a skill, review permissions, and sync SKILL.md to ~/.agents/skills
+  install    Install a skill, review permissions, and sync SKILL.md + references/ to ~/.agents/skills
   list       List locally installed skills
-  run        Execute a skill tool inside a sandboxed container
-  remove     Uninstall a skill and clean up its synced SKILL.md
+  exec       Execute a whitelisted skill entrypoint inside a sandboxed container
+  remove     Uninstall a skill and clean up its synced files
   serve      Start the unified MCP gateway (stdio or Streamable HTTP)
   tap        Manage remote Git Tap skill indexes (add, list, update, remove, search)
   client     Connect or disconnect AI clients (Claude, Cursor, Codex, Gemini)
@@ -403,15 +402,8 @@ func (a *app) printPermissionSummary(pkg *registry.SkillPackage, clients []regis
 		fmt.Fprintf(a.stdout, "  Secrets:   %s\n", strings.Join(s.Permissions.Secrets, ", "))
 	}
 
-	if len(s.Tools) > 0 {
-		fmt.Fprintln(a.stdout, "Tools:")
-		for _, t := range s.Tools {
-			if t.Description != "" {
-				fmt.Fprintf(a.stdout, "  - %s: %s\n", t.Name, t.Description)
-			} else {
-				fmt.Fprintf(a.stdout, "  - %s\n", t.Name)
-			}
-		}
+	if len(s.Entrypoints) > 0 {
+		fmt.Fprintf(a.stdout, "Entrypoints: %s\n", strings.Join(s.Entrypoints, ", "))
 	}
 
 	if len(clients) > 0 {
@@ -466,16 +458,15 @@ func (a *app) cmdList(ctx context.Context, args []string) int {
 	}
 
 	tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tVERSION\tNETWORK\tWORKSPACE\tTOOLS")
+	fmt.Fprintln(tw, "NAME\tVERSION\tNETWORK\tWORKSPACE\tENTRYPOINTS")
 	for _, item := range installed {
 		s := item.Package.Spec
 		ver := s.Version
 		if ver == "" {
 			ver = "-"
 		}
-		toolsCol := strconv.Itoa(len(s.Tools))
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-			s.Name, ver, s.Permissions.Network, s.Permissions.Workspace, toolsCol)
+			s.Name, ver, s.Permissions.Network, s.Permissions.Workspace, strings.Join(s.Entrypoints, ", "))
 	}
 	_ = tw.Flush()
 	return 0
@@ -509,26 +500,27 @@ func (a *app) cmdRemove(ctx context.Context, args []string) int {
 	return 0
 }
 
-func (a *app) cmdRun(ctx context.Context, args []string) int {
+func (a *app) cmdExec(ctx context.Context, args []string) int {
 	var (
 		workspaceDir string
 		timeout      time.Duration
 		skillName    string
-		toolName     string
-		toolRawArgs  []string
+		entrypoint   string
+		execArgs     []string
 	)
 
-	// Parse run-level flags before <skill> <tool>, preserving all flags after <tool>
-	// for the tool itself.
+	// Parse exec-level flags before <skill> [--] <entrypoint> [args...].
+	// Once <entrypoint> is encountered (or after "--"), every remaining argument
+	// is forwarded verbatim as raw argv to the container entrypoint (ADR-0016).
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 		if skillName == "" && isHelpFlag(arg) {
-			a.printRunUsage()
+			a.printExecUsage()
 			return 0
 		}
 		if skillName == "" && strings.HasPrefix(arg, "-") {
-			next, err := parseRunGlobalFlag(args, i, &workspaceDir, &timeout)
+			next, err := parseExecGlobalFlag(args, i, &workspaceDir, &timeout)
 			if err != nil {
 				fmt.Fprintf(a.stderr, "error: %v\n", err)
 				return 1
@@ -541,19 +533,33 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 			i++
 			continue
 		}
-		if toolName == "" {
+		if arg == "--" {
+			i++
+			if i < len(args) {
+				entrypoint = args[i]
+				execArgs = args[i+1:]
+			}
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
 			if isHelpFlag(arg) {
 				break
 			}
-			toolName = arg
-			i++
-			toolRawArgs = args[i:]
-			break
+			next, err := parseExecGlobalFlag(args, i, &workspaceDir, &timeout)
+			if err != nil {
+				fmt.Fprintf(a.stderr, "error: %v\n", err)
+				return 1
+			}
+			i = next
+			continue
 		}
+		entrypoint = arg
+		execArgs = args[i+1:]
+		break
 	}
 
 	if skillName == "" {
-		a.printRunUsage()
+		a.printExecUsage()
 		return 1
 	}
 
@@ -574,60 +580,33 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 	}
 
 	skillSpec := installed.Package.Spec
-	if toolName == "" {
-		a.printSkillToolsHelp(skillSpec)
-		return 0
-	}
-
-	toolSpec, ok := skillSpec.FindTool(toolName)
-	if !ok {
-		fmt.Fprintf(a.stderr, "error: tool %q not found in skill %q\n\n", toolName, skillName)
-		a.printSkillToolsHelp(skillSpec)
-		return 1
-	}
-
-	if len(toolRawArgs) == 1 && isHelpFlag(toolRawArgs[0]) {
-		a.printToolHelp(skillName, toolSpec)
+	if entrypoint == "" {
+		a.printSkillEntrypointsHelp(skillSpec)
 		return 0
 	}
 
 	start := time.Now()
-	cliStringArgs, err := parseDynamicToolArgs(toolSpec, toolRawArgs, &workspaceDir, &timeout)
-	if err != nil {
-		a.recordAudit(ctx, audit.Record{
-			Timestamp:  start.UTC(),
-			Caller:     audit.CallerCLI,
-			SkillName:  skillName,
-			ToolName:   toolName,
-			ArgsJSON:   "{}",
-			Status:     audit.StatusBlocked,
-			ExitCode:   1,
-			DurationMS: time.Since(start).Milliseconds(),
-			ErrorMsg:   err.Error(),
-		})
-		fmt.Fprintf(a.stderr, "error: %v\n\n", err)
-		a.printToolHelp(skillName, toolSpec)
-		return 1
+	rawArgsMap := map[string]any{"entrypoint": entrypoint}
+	if len(execArgs) > 0 {
+		rawArgsMap["args"] = execArgs
 	}
 
-	typedArgs, err := toolSpec.CoerceCLIArgs(cliStringArgs)
-	if err != nil {
-		rawMap := make(map[string]any, len(cliStringArgs))
-		for k, v := range cliStringArgs {
-			rawMap[k] = v
-		}
+	if !skillSpec.HasEntrypoint(entrypoint) {
+		errMsg := fmt.Sprintf("entrypoint %q is not allowed by skill %q (allowed: %s)",
+			entrypoint, skillName, strings.Join(skillSpec.Entrypoints, ", "))
 		a.recordAudit(ctx, audit.Record{
 			Timestamp:  start.UTC(),
 			Caller:     audit.CallerCLI,
 			SkillName:  skillName,
-			ToolName:   toolName,
-			ArgsJSON:   audit.SanitizeArgs(rawMap, nil),
+			ToolName:   entrypoint,
+			ArgsJSON:   audit.SanitizeArgs(rawArgsMap, nil),
 			Status:     audit.StatusBlocked,
 			ExitCode:   1,
 			DurationMS: time.Since(start).Milliseconds(),
-			ErrorMsg:   err.Error(),
+			ErrorMsg:   errMsg,
 		})
-		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		fmt.Fprintf(a.stderr, "error: %s\n\n", errMsg)
+		a.printSkillEntrypointsHelp(skillSpec)
 		return 1
 	}
 
@@ -638,8 +617,8 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 				Timestamp:  start.UTC(),
 				Caller:     audit.CallerCLI,
 				SkillName:  skillName,
-				ToolName:   toolName,
-				ArgsJSON:   audit.SanitizeArgs(typedArgs, nil),
+				ToolName:   entrypoint,
+				ArgsJSON:   audit.SanitizeArgs(rawArgsMap, nil),
 				Status:     audit.StatusBlocked,
 				ExitCode:   1,
 				DurationMS: time.Since(start).Milliseconds(),
@@ -668,8 +647,8 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 			Timestamp:  start.UTC(),
 			Caller:     audit.CallerCLI,
 			SkillName:  skillName,
-			ToolName:   toolName,
-			ArgsJSON:   audit.SanitizeArgs(typedArgs, nil),
+			ToolName:   entrypoint,
+			ArgsJSON:   audit.SanitizeArgs(rawArgsMap, nil),
 			Status:     audit.StatusError,
 			ExitCode:   1,
 			DurationMS: time.Since(start).Milliseconds(),
@@ -679,7 +658,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		return 1
 	}
 	secretVals := audit.SecretValues(secrets)
-	sanitizedArgs := audit.SanitizeArgs(typedArgs, secretVals)
+	sanitizedArgs := audit.SanitizeArgs(rawArgsMap, secretVals)
 
 	backend, err := a.newBackend()
 	if err != nil {
@@ -687,7 +666,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 			Timestamp:  start.UTC(),
 			Caller:     audit.CallerCLI,
 			SkillName:  skillName,
-			ToolName:   toolName,
+			ToolName:   entrypoint,
 			ArgsJSON:   sanitizedArgs,
 			Status:     audit.StatusError,
 			ExitCode:   1,
@@ -699,9 +678,9 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 	}
 	defer backend.Close()
 
-	res, err := backend.Invoke(ctx, skillSpec, runtime.InvokeRequest{
-		ToolName:     toolName,
-		Args:         typedArgs,
+	res, err := backend.Exec(ctx, skillSpec, runtime.ExecRequest{
+		Entrypoint:   entrypoint,
+		Args:         execArgs,
 		WorkspaceDir: workspaceDir,
 		Secrets:      secrets,
 		Timeout:      timeout,
@@ -715,14 +694,14 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 			Timestamp:  start.UTC(),
 			Caller:     audit.CallerCLI,
 			SkillName:  skillName,
-			ToolName:   toolName,
+			ToolName:   entrypoint,
 			ArgsJSON:   sanitizedArgs,
 			Status:     status,
 			ExitCode:   1,
 			DurationMS: time.Since(start).Milliseconds(),
 			ErrorMsg:   audit.SanitizeText(err.Error(), secretVals, audit.MaxErrorBytes),
 		})
-		fmt.Fprintf(a.stderr, "error: execute %s/%s: %v\n", skillName, toolName, err)
+		fmt.Fprintf(a.stderr, "error: execute %s (%s): %v\n", skillName, entrypoint, err)
 		return 1
 	}
 
@@ -740,7 +719,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) int {
 		Timestamp:  start.UTC(),
 		Caller:     audit.CallerCLI,
 		SkillName:  skillName,
-		ToolName:   toolName,
+		ToolName:   entrypoint,
 		ArgsJSON:   sanitizedArgs,
 		Status:     status,
 		ExitCode:   res.ExitCode,
@@ -2352,61 +2331,31 @@ func summarizeTableCell(s string, maxRunes int) string {
 	return string(runes[:maxRunes-3]) + "..."
 }
 
-func (a *app) printRunUsage() {
+func (a *app) printExecUsage() {
 	fmt.Fprint(a.stdout, `Usage:
-  skrun run [--workspace <dir>] [--timeout <duration>] <skill> <tool> [--<param> <value> ...]
+  skrun exec [--workspace <dir>] [--timeout <duration>] <skill> -- <entrypoint> [args...]
 
 Options:
   -w, --workspace <dir>       Host workspace directory to bind-mount at /workspace (default: current dir)
       --timeout <duration>    Maximum execution duration (e.g. 30s, 2m)
 
 Examples:
-  skrun run media-kit probe_video --input demo.mp4
-  skrun run media-kit to_gif --input demo.mp4 --output out/demo.gif --duration 5
+  skrun exec media-kit -- ffprobe -v quiet -print_format json -show_format demo.mp4
+  skrun exec media-kit -- ffmpeg -y -t 10 -i demo.mp4 out/demo.gif
 `)
 }
 
-func (a *app) printSkillToolsHelp(s *spec.SkillSpec) {
-	fmt.Fprintf(a.stdout, "Available tools for skill %q:\n", s.Name)
-	for i := range s.Tools {
-		t := &s.Tools[i]
-		if t.Description != "" {
-			fmt.Fprintf(a.stdout, "  %-18s %s\n", t.Name, t.Description)
-		} else {
-			fmt.Fprintf(a.stdout, "  %s\n", t.Name)
-		}
+func (a *app) printSkillEntrypointsHelp(s *spec.SkillSpec) {
+	fmt.Fprintf(a.stdout, "Allowed entrypoints for skill %q:\n", s.Name)
+	for _, ep := range s.Entrypoints {
+		fmt.Fprintf(a.stdout, "  - %s\n", ep)
 	}
-	fmt.Fprintf(a.stdout, "\nRun `skrun run %s <tool> --help` to inspect parameters.\n", s.Name)
-}
-
-func (a *app) printToolHelp(skillName string, t *spec.ToolSpec) {
-	fmt.Fprintf(a.stdout, "Usage:\n  skrun run %s %s [flags]\n", skillName, t.Name)
-	if t.Description != "" {
-		fmt.Fprintf(a.stdout, "\n%s\n", t.Description)
-	}
-	if len(t.Inputs) == 0 {
-		return
-	}
-	fmt.Fprintln(a.stdout, "\nParameters:")
-	names := make([]string, 0, len(t.Inputs))
-	for k := range t.Inputs {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	for _, k := range names {
-		in := t.Inputs[k]
-		meta := string(in.Type)
-		if in.Required {
-			meta += ", required"
-		}
-		if in.Default != nil {
-			meta += fmt.Sprintf(", default=%v", in.Default)
-		}
-		fmt.Fprintf(a.stdout, "  --%-16s (%s) %s\n", k, meta, in.Description)
+	if len(s.Entrypoints) > 0 {
+		fmt.Fprintf(a.stdout, "\nRun `skrun exec %s -- %s [args...]` to execute inside the sandbox.\n", s.Name, s.Entrypoints[0])
 	}
 }
 
-func parseRunGlobalFlag(args []string, idx int, workspaceDir *string, timeout *time.Duration) (int, error) {
+func parseExecGlobalFlag(args []string, idx int, workspaceDir *string, timeout *time.Duration) (int, error) {
 	arg := args[idx]
 	switch {
 	case arg == "-w" || arg == "--workspace":
@@ -2437,78 +2386,8 @@ func parseRunGlobalFlag(args []string, idx int, workspaceDir *string, timeout *t
 		*timeout = d
 		return idx + 1, nil
 	default:
-		return idx, fmt.Errorf("unknown run option: %s", arg)
+		return idx, fmt.Errorf("unknown exec option: %s", arg)
 	}
-}
-
-func parseDynamicToolArgs(tool *spec.ToolSpec, raw []string, workspaceDir *string, timeout *time.Duration) (map[string]string, error) {
-	result := make(map[string]string)
-	for i := 0; i < len(raw); i++ {
-		arg := raw[i]
-		if !strings.HasPrefix(arg, "-") {
-			return nil, fmt.Errorf("unexpected positional argument %q (pass parameters as --name value)", arg)
-		}
-
-		// Allow trailing --workspace / --timeout when they do not collide with declared tool inputs.
-		if (arg == "-w" || arg == "--workspace" || strings.HasPrefix(arg, "--workspace=")) && !hasInput(tool, "workspace") {
-			next, err := parseRunGlobalFlag(raw, i, workspaceDir, timeout)
-			if err != nil {
-				return nil, err
-			}
-			i = next - 1
-			continue
-		}
-		if (arg == "--timeout" || strings.HasPrefix(arg, "--timeout=")) && !hasInput(tool, "timeout") {
-			next, err := parseRunGlobalFlag(raw, i, workspaceDir, timeout)
-			if err != nil {
-				return nil, err
-			}
-			i = next - 1
-			continue
-		}
-
-		trimmed := strings.TrimLeft(arg, "-")
-		if trimmed == "" {
-			return nil, fmt.Errorf("invalid flag %q", arg)
-		}
-
-		name, val, hasEq := strings.Cut(trimmed, "=")
-		schema, declared := tool.Inputs[name]
-		if !declared {
-			return nil, fmt.Errorf("unknown parameter --%s for tool %q", name, tool.Name)
-		}
-
-		if hasEq {
-			result[name] = val
-			continue
-		}
-
-		// Bare boolean flags like `--verbose` default to "true" unless followed by an explicit bool literal.
-		if schema.Type == spec.InputBoolean {
-			if i+1 < len(raw) && !strings.HasPrefix(raw[i+1], "-") {
-				nextLower := strings.ToLower(strings.TrimSpace(raw[i+1]))
-				if nextLower == "true" || nextLower == "false" || nextLower == "1" || nextLower == "0" {
-					i++
-					result[name] = raw[i]
-					continue
-				}
-			}
-			result[name] = "true"
-			continue
-		}
-
-		if i+1 >= len(raw) {
-			return nil, fmt.Errorf("parameter --%s requires a value", name)
-		}
-		i++
-		result[name] = raw[i]
-	}
-	return result, nil
-}
-
-func hasInput(t *spec.ToolSpec, name string) bool {
-	_, ok := t.Inputs[name]
-	return ok
 }
 
 func isHelpFlag(arg string) bool {

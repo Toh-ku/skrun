@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -255,9 +256,9 @@ func (b *DockerBackend) PurgeManagedContainers(ctx context.Context, includeRunni
 	return removed, firstErr
 }
 
-// Invoke executes a skill tool inside a least-privilege sandboxed container,
-// reusing warm-pool instances across consecutive calls.
-func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req InvokeRequest) (*InvokeResult, error) {
+// Exec executes a whitelisted skill entrypoint with raw argv inside a least-privilege
+// sandboxed container, reusing warm-pool instances across consecutive calls (ADR-0016, ADR-0018).
+func (b *DockerBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req ExecRequest) (*ExecResult, error) {
 	if err := b.checkOpen(); err != nil {
 		return nil, err
 	}
@@ -268,24 +269,26 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 		return nil, fmt.Errorf("invalid skill spec: %w", err)
 	}
 
-	resolved, err := skill.ResolveInvocation(req.ToolName, req.Args)
+	argv, err := skill.BuildExecArgv(req.Entrypoint, req.Args)
 	if err != nil {
 		return nil, err
 	}
 
 	var absWorkspace string
-	if skill.Permissions.Workspace != spec.WorkspaceNone || len(resolved.Files) > 0 {
+	if skill.Permissions.Workspace != spec.WorkspaceNone {
 		absWorkspace, err = ValidateWorkspaceDir(req.WorkspaceDir)
 		if err != nil {
 			return nil, err
 		}
-		// Enforce filesystem & symlink boundary checks on every `type: file` input.
-		for _, f := range resolved.Files {
-			if _, _, err := ResolveWorkspacePath(absWorkspace, f.RelPath); err != nil {
-				return nil, fmt.Errorf("tool %q file argument %q: %w", req.ToolName, f.Name, err)
-			}
-		}
 	}
+
+	sanitizedArgs, err := sanitizeExecArgs(argv[1:], absWorkspace, skill.Permissions.Workspace)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint %q argument: %w", req.Entrypoint, err)
+	}
+	cmd := make([]string, 0, 1+len(sanitizedArgs))
+	cmd = append(cmd, argv[0])
+	cmd = append(cmd, sanitizedArgs...)
 
 	execCtx := ctx
 	var cancel context.CancelFunc
@@ -326,7 +329,7 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 		execCtx,
 		entry.containerID,
 		entry.workingDir,
-		resolved.Command,
+		cmd,
 		execEnv,
 	)
 	if err != nil {
@@ -339,12 +342,82 @@ func (b *DockerBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req I
 		return nil, err
 	}
 
-	return &InvokeResult{
+	return &ExecResult{
 		Stdout:   stdout,
 		Stderr:   stderr,
 		ExitCode: exitCode,
 		Duration: time.Since(start),
 	}, nil
+}
+
+// sanitizeExecArgs validates host absolute path arguments per ADR-0016:
+//   - Relative paths and container POSIX paths (e.g. /workspace/..., /dev/stdout) pass through.
+//   - Host paths under absWorkspace are validated via ResolveWorkspacePath (including symlink checks)
+//     and rewritten to their POSIX /workspace/... container path.
+//   - Host Windows drive/UNC paths outside absWorkspace (or when workspace is none) are rejected.
+func sanitizeExecArgs(args []string, absWorkspace string, wsAccess spec.WorkspaceAccess) ([]string, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	out := make([]string, len(args))
+	for i, arg := range args {
+		if strings.ContainsRune(arg, '\x00') {
+			return nil, fmt.Errorf("args[%d] must not contain NUL byte", i)
+		}
+
+		// Map host paths residing within absWorkspace into /workspace/... after symlink checks.
+		if wsAccess != spec.WorkspaceNone && absWorkspace != "" {
+			if rel, ok := matchHostWorkspacePrefix(absWorkspace, arg); ok {
+				if rel == "" {
+					out[i] = ContainerWorkspaceDir
+					continue
+				}
+				_, containerPath, err := ResolveWorkspacePath(absWorkspace, rel)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = containerPath
+				continue
+			}
+		}
+
+		// Block explicit Windows drive-letter or UNC paths that did not match the authorized workspace.
+		if isWindowsHostPath(arg) {
+			if wsAccess == spec.WorkspaceNone {
+				return nil, fmt.Errorf("host absolute path %q is not allowed when workspace access is %q", arg, spec.WorkspaceNone)
+			}
+			return nil, fmt.Errorf("host absolute path escapes workspace boundary: %q", arg)
+		}
+
+		out[i] = arg
+	}
+	return out, nil
+}
+
+func matchHostWorkspacePrefix(absWorkspace, arg string) (string, bool) {
+	if !filepath.IsAbs(arg) && !isWindowsHostPath(arg) {
+		return "", false
+	}
+	cleanWS := filepath.Clean(absWorkspace)
+	cleanArg := filepath.Clean(arg)
+	rel, err := relativePathPlatform(cleanWS, cleanArg)
+	if err != nil || escapesBoundary(rel) {
+		return "", false
+	}
+	if rel == "." {
+		return "", true
+	}
+	return rel, true
+}
+
+func isWindowsHostPath(arg string) bool {
+	if strings.HasPrefix(arg, `\\`) {
+		return true
+	}
+	if len(arg) >= 2 && ((arg[0] >= 'a' && arg[0] <= 'z') || (arg[0] >= 'A' && arg[0] <= 'Z')) && arg[1] == ':' {
+		return true
+	}
+	return false
 }
 
 // Close stops and removes all active warm-pool containers managed by this backend

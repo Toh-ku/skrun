@@ -27,23 +27,23 @@ import (
 type fakeGatewayBackend struct {
 	mu sync.Mutex
 
-	invokeFn  func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error)
+	execFn    func(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error)
 	lastSkill *spec.SkillSpec
-	lastReq   runtime.InvokeRequest
+	lastReq   runtime.ExecRequest
 }
 
 func (f *fakeGatewayBackend) HealthCheck(ctx context.Context) error { return nil }
 
-func (f *fakeGatewayBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
+func (f *fakeGatewayBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error) {
 	f.mu.Lock()
 	f.lastSkill = skill
 	f.lastReq = req
-	fn := f.invokeFn
+	fn := f.execFn
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, skill, req)
 	}
-	return &runtime.InvokeResult{Stdout: "ok", ExitCode: 0, Duration: 5 * time.Millisecond}, nil
+	return &runtime.ExecResult{Stdout: "ok", ExitCode: 0, Duration: 5 * time.Millisecond}, nil
 }
 
 func (f *fakeGatewayBackend) Close() error { return nil }
@@ -103,14 +103,14 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 
 	wsDir := t.TempDir()
 	backend := &fakeGatewayBackend{
-		invokeFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
-			if req.ToolName == "probe_video" && req.Args["input"] == "../escape.mp4" {
-				return nil, errors.New("tool \"probe_video\" file argument \"input\": file path escapes workspace boundary (secret-val-999)")
+		execFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error) {
+			if req.Entrypoint == "ffprobe" && len(req.Args) > 0 && req.Args[0] == "../escape.mp4" {
+				return nil, errors.New("entrypoint \"ffprobe\" argument: host absolute path escapes workspace boundary (secret-val-999)")
 			}
-			if req.ToolName == "to_gif" && req.Args["input"] == "bad.mp4" {
-				return &runtime.InvokeResult{Stderr: "ffmpeg failed", ExitCode: 2, Duration: 8 * time.Millisecond}, nil
+			if req.Entrypoint == "ffmpeg" && len(req.Args) > 0 && req.Args[0] == "bad.mp4" {
+				return &runtime.ExecResult{Stderr: "ffmpeg failed", ExitCode: 2, Duration: 8 * time.Millisecond}, nil
 			}
-			return &runtime.InvokeResult{Stdout: `{"duration":"10.0"}`, ExitCode: 0, Duration: 12 * time.Millisecond}, nil
+			return &runtime.ExecResult{Stdout: `{"duration":"10.0"}`, ExitCode: 0, Duration: 12 * time.Millisecond}, nil
 		},
 	}
 
@@ -143,20 +143,20 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 	}
 	defer cs.Close()
 
-	// 1. ListTools verifies namespacing and JSON Schema generation.
+	// 1. ListTools verifies single `<skill>__exec` tool with entrypoint enum JSON Schema.
 	toolsRes, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 2 {
-		t.Fatalf("len(Tools) = %d, want 2", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 1 {
+		t.Fatalf("len(Tools) = %d, want 1", len(toolsRes.Tools))
 	}
-	if toolsRes.Tools[0].Name != "media-kit__probe_video" || toolsRes.Tools[1].Name != "media-kit__to_gif" {
-		t.Errorf("unexpected tool names: %q, %q", toolsRes.Tools[0].Name, toolsRes.Tools[1].Name)
+	if toolsRes.Tools[0].Name != "media-kit__exec" {
+		t.Errorf("unexpected tool name: %q, want media-kit__exec", toolsRes.Tools[0].Name)
 	}
-	schemaBytes, _ := json.Marshal(toolsRes.Tools[1].InputSchema)
-	if !strings.Contains(string(schemaBytes), `"type":"integer"`) || !strings.Contains(string(schemaBytes), `"required":["input","output"]`) {
-		t.Errorf("unexpected JSON schema for to_gif: %s", string(schemaBytes))
+	schemaBytes, _ := json.Marshal(toolsRes.Tools[0].InputSchema)
+	if !strings.Contains(string(schemaBytes), `"enum":["ffprobe","ffmpeg"]`) || !strings.Contains(string(schemaBytes), `"required":["entrypoint"]`) {
+		t.Errorf("unexpected JSON schema for media-kit__exec: %s", string(schemaBytes))
 	}
 
 	// 2. Resources & Prompts expose SKILL.md without workflow loss.
@@ -165,7 +165,7 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 		t.Fatalf("unexpected resources: err=%v list=%+v", err, resList)
 	}
 	readRes, err := cs.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "skill://media-kit/SKILL.md"})
-	if err != nil || len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "media-kit__probe_video") {
+	if err != nil || len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "media-kit__exec") {
 		t.Fatalf("unexpected ReadResource: err=%v res=%+v", err, readRes)
 	}
 
@@ -180,8 +180,8 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 
 	// 3. CallTool ok / non-zero error / blocked error.
 	callOK, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "media-kit__probe_video",
-		Arguments: map[string]any{"input": "demo.mp4"},
+		Name:      "media-kit__exec",
+		Arguments: map[string]any{"entrypoint": "ffprobe", "args": []string{"demo.mp4"}},
 	})
 	if err != nil || callOK.IsError {
 		t.Fatalf("CallTool ok failed: err=%v res=%+v", err, callOK)
@@ -191,22 +191,22 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 	}
 
 	callNonZero, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "media-kit__to_gif",
-		Arguments: map[string]any{"input": "bad.mp4", "output": "out.gif", "duration": 5},
+		Name:      "media-kit__exec",
+		Arguments: map[string]any{"entrypoint": "ffmpeg", "args": []string{"bad.mp4"}},
 	})
 	if err != nil || !callNonZero.IsError {
 		t.Fatalf("expected IsError=true on non-zero exit, err=%v res=%+v", err, callNonZero)
 	}
 
 	callBlocked, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "media-kit__probe_video",
-		Arguments: map[string]any{"input": "../escape.mp4"},
+		Name:      "media-kit__exec",
+		Arguments: map[string]any{"entrypoint": "ffprobe", "args": []string{"../escape.mp4"}},
 	})
 	if err != nil || !callBlocked.IsError {
 		t.Fatalf("expected IsError=true on blocked path, err=%v res=%+v", err, callBlocked)
 	}
 
-	// 4. Verify audit records persisted with accurate statuses.
+	// 4. Verify audit records persisted with accurate statuses and entrypoint tool names.
 	recs, err := auditLogger.List(context.Background(), 10)
 	if err != nil || len(recs) != 3 {
 		t.Fatalf("expected 3 audit records, err=%v len=%d", err, len(recs))
@@ -214,8 +214,8 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 	if recs[0].Status != audit.StatusBlocked || recs[1].Status != audit.StatusError || recs[2].Status != audit.StatusOK {
 		t.Errorf("unexpected audit statuses (newest first): %s, %s, %s", recs[0].Status, recs[1].Status, recs[2].Status)
 	}
-	if recs[2].Caller != audit.CallerMCPStdio {
-		t.Errorf("Caller = %q, want %q", recs[2].Caller, audit.CallerMCPStdio)
+	if recs[2].Caller != audit.CallerMCPStdio || recs[2].ToolName != "ffprobe" {
+		t.Errorf("Caller/ToolName = %q/%q, want %q/ffprobe", recs[2].Caller, recs[2].ToolName, audit.CallerMCPStdio)
 	}
 
 	// 5. Dynamic skill discovery without restarting the gateway session.
@@ -223,29 +223,24 @@ func TestGateway_CommandSkillToolsResourcesPromptsDynamicAndAudit(t *testing.T) 
 name: echo-kit
 version: 1.0.0
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: none
   workspace: none
-tools:
-  - name: say
-    inputs:
-      msg:
-        type: string
-        required: true
-    command: ["echo", "{{.msg}}"]
 `, "# Echo Kit Workflow\n")
 
 	toolsAfterInstall, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
-	if err != nil || len(toolsAfterInstall.Tools) != 3 {
-		t.Fatalf("expected 3 tools after hot install, err=%v len=%d", err, len(toolsAfterInstall.Tools))
+	if err != nil || len(toolsAfterInstall.Tools) != 2 {
+		t.Fatalf("expected 2 tools after hot install, err=%v len=%d", err, len(toolsAfterInstall.Tools))
 	}
 
 	if err := mgr.Uninstall(context.Background(), "media-kit"); err != nil {
 		t.Fatalf("Uninstall media-kit: %v", err)
 	}
 	toolsAfterRemove, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
-	if err != nil || len(toolsAfterRemove.Tools) != 1 || toolsAfterRemove.Tools[0].Name != "echo-kit__say" {
-		t.Fatalf("expected only echo-kit__say after uninstall, err=%v tools=%+v", err, toolsAfterRemove.Tools)
+	if err != nil || len(toolsAfterRemove.Tools) != 1 || toolsAfterRemove.Tools[0].Name != "echo-kit__exec" {
+		t.Fatalf("expected only echo-kit__exec after uninstall, err=%v tools=%+v", err, toolsAfterRemove.Tools)
 	}
 
 	cancelSrv()
@@ -260,16 +255,11 @@ func TestGateway_WorkspaceRootsAndExplicitCeiling(t *testing.T) {
 name: ws-skill
 version: 1.0.0
 image: alpine:3.20
+entrypoints:
+  - cat
 permissions:
   network: none
   workspace: ro
-tools:
-  - name: read
-    inputs:
-      file:
-        type: file
-        required: true
-    command: ["cat", "/workspace/{{.file}}"]
 `, "# WS Skill\n")
 
 	t.Run("adopts client MCP root when --workspace is not explicit", func(t *testing.T) {
@@ -303,8 +293,8 @@ tools:
 		defer cs.Close()
 
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "ws-skill__read",
-			Arguments: map[string]any{"file": "README.md"},
+			Name:      "ws-skill__exec",
+			Arguments: map[string]any{"entrypoint": "cat", "args": []string{"README.md"}},
 		})
 		if err != nil || res.IsError {
 			t.Fatalf("CallTool failed: err=%v res=%+v", err, res)
@@ -354,8 +344,8 @@ tools:
 
 		// Outside root is clamped to explicitBase.
 		if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "ws-skill__read",
-			Arguments: map[string]any{"file": "a.txt"},
+			Name:      "ws-skill__exec",
+			Arguments: map[string]any{"entrypoint": "cat", "args": []string{"a.txt"}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -367,8 +357,8 @@ tools:
 		client.RemoveRoots(pathToFileURI(outsideDir))
 		client.AddRoots(&mcp.Root{Name: "sub", URI: pathToFileURI(subDir)})
 		if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "ws-skill__read",
-			Arguments: map[string]any{"file": "b.txt"},
+			Name:      "ws-skill__exec",
+			Arguments: map[string]any{"entrypoint": "cat", "args": []string{"b.txt"}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -408,8 +398,8 @@ tools:
 		defer cs.Close()
 
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "ws-skill__read",
-			Arguments: map[string]any{"file": "a.txt"},
+			Name:      "ws-skill__exec",
+			Arguments: map[string]any{"entrypoint": "cat", "args": []string{"a.txt"}},
 		})
 		if err != nil || !res.IsError {
 			t.Fatalf("expected IsError=true when workspace missing, err=%v res=%+v", err, res)
@@ -487,12 +477,11 @@ func TestGateway_StreamableHTTPTransportAndSecurity(t *testing.T) {
 name: http-skill
 version: 1.0.0
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: none
   workspace: none
-tools:
-  - name: ping
-    command: ["echo", "pong"]
 `, "# HTTP Skill\n")
 
 	auditLogger, err := audit.NewSQLiteLogger(audit.WithHomeDir(mgr.HomeDir()))
@@ -502,8 +491,8 @@ tools:
 	defer auditLogger.Close()
 
 	backend := &fakeGatewayBackend{
-		invokeFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
-			return &runtime.InvokeResult{Stdout: "pong", ExitCode: 0, Duration: 3 * time.Millisecond}, nil
+		execFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error) {
+			return &runtime.ExecResult{Stdout: "pong", ExitCode: 0, Duration: 3 * time.Millisecond}, nil
 		},
 	}
 
@@ -580,19 +569,20 @@ tools:
 	defer cs.Close()
 
 	toolsRes, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
-	if err != nil || len(toolsRes.Tools) != 1 || toolsRes.Tools[0].Name != "http-skill__ping" {
+	if err != nil || len(toolsRes.Tools) != 1 || toolsRes.Tools[0].Name != "http-skill__exec" {
 		t.Fatalf("unexpected Streamable HTTP tools: err=%v res=%+v", err, toolsRes)
 	}
 
 	callRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-		Name: "http-skill__ping",
+		Name:      "http-skill__exec",
+		Arguments: map[string]any{"entrypoint": "echo", "args": []string{"pong"}},
 	})
 	if err != nil || callRes.IsError || extractTextSummary(callRes.Content) != "pong" {
 		t.Fatalf("unexpected Streamable HTTP CallTool: err=%v res=%+v", err, callRes)
 	}
 
 	recs, err := auditLogger.Query(context.Background(), audit.QueryFilter{Caller: audit.CallerMCPHTTP})
-	if err != nil || len(recs) != 1 || recs[0].ToolName != "ping" {
+	if err != nil || len(recs) != 1 || recs[0].ToolName != "echo" {
 		t.Fatalf("expected 1 mcp-http audit record, err=%v recs=%+v", err, recs)
 	}
 }
@@ -603,14 +593,13 @@ func TestGateway_SecretBrokerIsolationAndAuditScrubbing(t *testing.T) {
 name: broker-skill
 version: 1.0.0
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: none
   workspace: none
   secrets:
     - API_TOKEN
-tools:
-  - name: call_api
-    command: ["echo", "ok"]
 `, "# Broker Skill\n")
 
 	vault, err := secret.NewFileVault(secret.WithHomeDir(mgr.HomeDir()), secret.WithGetenv(func(string) (string, bool) { return "", false }))
@@ -632,7 +621,7 @@ tools:
 	defer auditLogger.Close()
 
 	backend := &fakeGatewayBackend{
-		invokeFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
+		execFn: func(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error) {
 			if req.Secrets["API_TOKEN"] != vaultSecret {
 				return nil, errors.New("expected granted vault secret")
 			}
@@ -665,7 +654,10 @@ tools:
 	}
 	defer cs.Close()
 
-	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "broker-skill__call_api"})
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "broker-skill__exec",
+		Arguments: map[string]any{"entrypoint": "echo", "args": []string{"ok"}},
+	})
 	if err != nil || !res.IsError {
 		t.Fatalf("expected IsError=true result, err=%v res=%+v", err, res)
 	}

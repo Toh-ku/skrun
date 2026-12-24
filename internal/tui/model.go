@@ -501,7 +501,7 @@ func (m Model) renderSkillsView() string {
 	}
 
 	b.WriteString(m.styles.tableHeader.Render(fmt.Sprintf("  %-18s %-8s %-10s %-10s %s",
-		"NAME", "VERSION", "NETWORK", "WORKSPACE", "TOOLS")))
+		"NAME", "VERSION", "NETWORK", "WORKSPACE", "ENTRYPOINTS")))
 	b.WriteString("\n")
 
 	for i, item := range m.skills {
@@ -510,7 +510,7 @@ func (m Model) renderSkillsView() string {
 		if ver == "" {
 			ver = "-"
 		}
-		toolsCol := fmt.Sprintf("%d", len(s.Tools))
+		epCol := strings.Join(s.Entrypoints, ", ")
 		prefix := "  "
 		if i == m.skillCursor {
 			prefix = "> "
@@ -521,7 +521,7 @@ func (m Model) renderSkillsView() string {
 			truncateRunes(ver, 8),
 			truncateRunes(string(s.Permissions.Network), 10),
 			truncateRunes(string(s.Permissions.Workspace), 10),
-			toolsCol,
+			epCol,
 		)
 		line = truncateRunes(line, maxInt(m.width-2, 40))
 		if i == m.skillCursor {
@@ -537,6 +537,7 @@ func (m Model) renderSkillsView() string {
 	var detail strings.Builder
 	detail.WriteString(m.styles.detailTitle.Render("Skill Details: "+s.Name) + "\n")
 	detail.WriteString(fmt.Sprintf("Image:       %s\n", s.Image))
+	detail.WriteString(fmt.Sprintf("Entrypoints: %s\n", strings.Join(s.Entrypoints, ", ")))
 	if s.Description != "" {
 		detail.WriteString(fmt.Sprintf("Description: %s\n", truncateRunes(s.Description, maxInt(m.width-18, 30))))
 	}

@@ -27,9 +27,9 @@ type stubBackend struct {
 	info      *runtime.EngineInfo
 
 	lastSkill *spec.SkillSpec
-	lastReq   runtime.InvokeRequest
-	invokeRes *runtime.InvokeResult
-	invokeErr error
+	lastReq   runtime.ExecRequest
+	execRes   *runtime.ExecResult
+	execErr   error
 	closed    bool
 }
 
@@ -44,16 +44,16 @@ func (s *stubBackend) InspectEngine(ctx context.Context) (*runtime.EngineInfo, e
 	return s.info, nil
 }
 
-func (s *stubBackend) Invoke(ctx context.Context, skill *spec.SkillSpec, req runtime.InvokeRequest) (*runtime.InvokeResult, error) {
+func (s *stubBackend) Exec(ctx context.Context, skill *spec.SkillSpec, req runtime.ExecRequest) (*runtime.ExecResult, error) {
 	s.lastSkill = skill
 	s.lastReq = req
-	if s.invokeErr != nil {
-		return nil, s.invokeErr
+	if s.execErr != nil {
+		return nil, s.execErr
 	}
-	if s.invokeRes != nil {
-		return s.invokeRes, nil
+	if s.execRes != nil {
+		return s.execRes, nil
 	}
-	return &runtime.InvokeResult{ExitCode: 0}, nil
+	return &runtime.ExecResult{ExitCode: 0}, nil
 }
 
 func (s *stubBackend) Close() error {
@@ -152,10 +152,10 @@ func TestCLI_Doctor(t *testing.T) {
 	})
 }
 
-func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
+func TestCLI_InstallListExecRemoveWorkflow(t *testing.T) {
 	mediaKitDir := filepath.Join("..", "..", "examples", "media-kit")
 	backend := &stubBackend{
-		invokeRes: &runtime.InvokeResult{
+		execRes: &runtime.ExecResult{
 			Stdout:   `{"format":{"duration":"12.5"}}` + "\n",
 			Stderr:   "info: probed\n",
 			ExitCode: 0,
@@ -220,23 +220,19 @@ func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
 		t.Errorf("unexpected list output: %s", stdout.String())
 	}
 
-	// 4. `skrun run` coerces dynamic flags, passes workspace & timeout, and forwards stdout/stderr.
+	// 4. `skrun exec` forwards raw argv verbatim after `--`, passing workspace & timeout.
 	stdout.Reset()
 	stderr.Reset()
 	customWS := t.TempDir()
 	code := a.run(context.Background(), []string{
-		"run", "media-kit", "to_gif",
-		"--input", "clips/demo.mp4",
-		"--output=out/demo.gif",
-		"--duration", "5",
-		"--workspace", customWS,
-		"--timeout", "45s",
+		"exec", "--workspace", customWS, "--timeout", "45s",
+		"media-kit", "--", "ffmpeg", "-y", "-t", "5", "-i", "clips/demo.mp4", "out/demo.gif",
 	})
 	if code != 0 {
-		t.Fatalf("run failed (code=%d): stderr=%s", code, stderr.String())
+		t.Fatalf("exec failed (code=%d): stderr=%s", code, stderr.String())
 	}
 	if !backend.closed {
-		t.Error("expected backend.Close() after run")
+		t.Error("expected backend.Close() after exec")
 	}
 	if stdout.String() != "{\"format\":{\"duration\":\"12.5\"}}\n" {
 		t.Errorf("stdout = %q", stdout.String())
@@ -245,22 +241,34 @@ func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
 		t.Errorf("stderr = %q", stderr.String())
 	}
 	if backend.lastReq.WorkspaceDir != customWS || backend.lastReq.Timeout != 45*time.Second {
-		t.Errorf("unexpected InvokeRequest workspace/timeout: %+v", backend.lastReq)
+		t.Errorf("unexpected ExecRequest workspace/timeout: %+v", backend.lastReq)
 	}
-	wantArgs := map[string]any{
-		"input":    "clips/demo.mp4",
-		"output":   "out/demo.gif",
-		"duration": int64(5),
+	if backend.lastReq.Entrypoint != "ffmpeg" {
+		t.Errorf("Entrypoint = %q, want ffmpeg", backend.lastReq.Entrypoint)
 	}
+	wantArgs := []string{"-y", "-t", "5", "-i", "clips/demo.mp4", "out/demo.gif"}
 	if !reflect.DeepEqual(backend.lastReq.Args, wantArgs) {
 		t.Errorf("Args = %#v, want %#v", backend.lastReq.Args, wantArgs)
 	}
 
-	// 5. Non-zero container exit code propagates faithfully.
-	backend.invokeRes = &runtime.InvokeResult{Stderr: "bad video\n", ExitCode: 42}
+	// 4b. `skrun exec <skill>` prints allowed entrypoints and exits 0; disallowed entrypoint exits 1.
 	stdout.Reset()
 	stderr.Reset()
-	if code := a.run(context.Background(), []string{"run", "media-kit", "probe_video", "--input", "bad.mp4"}); code != 42 {
+	if code := a.run(context.Background(), []string{"exec", "media-kit"}); code != 0 {
+		t.Fatalf("exec help failed (code=%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ffprobe") || !strings.Contains(stdout.String(), "ffmpeg") {
+		t.Errorf("unexpected entrypoints help output: %s", stdout.String())
+	}
+	if code := a.run(context.Background(), []string{"exec", "media-kit", "--", "sh", "-c", "id"}); code != 1 {
+		t.Fatalf("expected disallowed entrypoint to fail with exit 1, got %d", code)
+	}
+
+	// 5. Non-zero container exit code propagates faithfully.
+	backend.execRes = &runtime.ExecResult{Stderr: "bad video\n", ExitCode: 42}
+	stdout.Reset()
+	stderr.Reset()
+	if code := a.run(context.Background(), []string{"exec", "media-kit", "--", "ffprobe", "bad.mp4"}); code != 42 {
 		t.Fatalf("expected propagated exit code 42, got %d", code)
 	}
 
@@ -275,27 +283,19 @@ func TestCLI_InstallListRunRemoveWorkflow(t *testing.T) {
 	}
 }
 
-func TestCLI_RunSecretWhitelistAndBooleanFlags(t *testing.T) {
+func TestCLI_ExecSecretWhitelistAndRawArgs(t *testing.T) {
 	skillDir := t.TempDir()
 	manifest := `
 name: flag-skill
 version: 0.1.0
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: none
   workspace: none
   secrets:
     - ALLOWED_API_KEY
-tools:
-  - name: check
-    inputs:
-      verbose:
-        type: boolean
-        default: false
-      msg:
-        type: string
-        required: true
-    command: ["echo", "{{.msg}}"]
 `
 	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
@@ -315,12 +315,13 @@ tools:
 		t.Fatalf("install failed: %s", stderr.String())
 	}
 
-	code := a.run(context.Background(), []string{"run", "flag-skill", "check", "--verbose", "--msg", "hello"})
+	code := a.run(context.Background(), []string{"exec", "flag-skill", "--", "echo", "--verbose", "hello"})
 	if code != 0 {
-		t.Fatalf("run failed (code=%d): %s", code, stderr.String())
+		t.Fatalf("exec failed (code=%d): %s", code, stderr.String())
 	}
-	if backend.lastReq.Args["verbose"] != true || backend.lastReq.Args["msg"] != "hello" {
-		t.Errorf("unexpected parsed args: %#v", backend.lastReq.Args)
+	wantArgs := []string{"--verbose", "hello"}
+	if backend.lastReq.Entrypoint != "echo" || !reflect.DeepEqual(backend.lastReq.Args, wantArgs) {
+		t.Errorf("unexpected exec req: entrypoint=%q args=%#v", backend.lastReq.Entrypoint, backend.lastReq.Args)
 	}
 	wantSecrets := map[string]string{"ALLOWED_API_KEY": "secret-123"}
 	if !reflect.DeepEqual(backend.lastReq.Secrets, wantSecrets) {
@@ -334,21 +335,13 @@ func TestCLI_AuditRecordingQueryAndRedaction(t *testing.T) {
 name: audit-skill
 version: 0.1.0
 image: alpine:3.20
+entrypoints:
+  - cat
 permissions:
   network: none
   workspace: ro
   secrets:
     - API_SECRET
-tools:
-  - name: inspect
-    inputs:
-      input:
-        type: file
-        access: ro
-        required: true
-      token:
-        type: string
-    command: ["cat", "/workspace/{{.input}}"]
 `
 	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
@@ -358,7 +351,7 @@ tools:
 	}
 
 	backend := &stubBackend{
-		invokeRes: &runtime.InvokeResult{
+		execRes: &runtime.ExecResult{
 			Stdout:   "ok\n",
 			ExitCode: 0,
 			Duration: 15 * time.Millisecond,
@@ -371,24 +364,21 @@ tools:
 		t.Fatalf("install failed: %s", stderr.String())
 	}
 
-	// 1. Successful invocation with a sensitive input parameter.
+	// 1. Successful invocation with a secret value appearing in args (must be redacted).
 	stdout.Reset()
 	stderr.Reset()
 	if code := a.run(context.Background(), []string{
-		"run", "audit-skill", "inspect",
-		"--input", "doc.txt",
-		"--token", "my-raw-token",
+		"exec", "audit-skill", "--", "cat", "doc.txt", "super-secret-xyz",
 	}); code != 0 {
-		t.Fatalf("run ok failed: %s", stderr.String())
+		t.Fatalf("exec ok failed: %s", stderr.String())
 	}
 
 	// 2. Invocation blocked by workspace boundary error (leaking secret value in error).
-	backend.invokeErr = errors.New("tool \"inspect\" file argument \"input\": file path escapes workspace boundary (super-secret-xyz)")
+	backend.execErr = errors.New("entrypoint \"cat\" argument: host absolute path escapes workspace boundary (super-secret-xyz)")
 	stdout.Reset()
 	stderr.Reset()
 	if code := a.run(context.Background(), []string{
-		"run", "audit-skill", "inspect",
-		"--input", "../etc/passwd",
+		"exec", "audit-skill", "--", "cat", "../etc/passwd",
 	}); code != 1 {
 		t.Fatalf("expected exit code 1 on blocked error, got %d", code)
 	}
@@ -423,8 +413,8 @@ tools:
 	if okRec.Status != audit.StatusOK || okRec.Caller != audit.CallerCLI {
 		t.Errorf("unexpected okRec: %+v", okRec)
 	}
-	if strings.Contains(okRec.ArgsJSON, "my-raw-token") {
-		t.Errorf("audit args_json leaked token parameter: %s", okRec.ArgsJSON)
+	if strings.Contains(okRec.ArgsJSON, "super-secret-xyz") {
+		t.Errorf("audit args_json leaked secret value: %s", okRec.ArgsJSON)
 	}
 
 	// 4. Table output with --status filter.
@@ -444,15 +434,15 @@ tools:
 		t.Fatalf("expected exit code 1 for invalid --status, got %d", code)
 	}
 
-	// 6. Audit logger failure is fail-open and does not break `skrun run`.
-	backend.invokeErr = nil
+	// 6. Audit logger failure is fail-open and does not break `skrun exec`.
+	backend.execErr = nil
 	a.newAuditLogger = func() (cliAuditLogger, error) {
 		return nil, errors.New("disk read-only")
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := a.run(context.Background(), []string{"run", "audit-skill", "inspect", "--input", "doc.txt"}); code != 0 {
-		t.Fatalf("expected fail-open run exit code 0, got %d; stderr=%s", code, stderr.String())
+	if code := a.run(context.Background(), []string{"exec", "audit-skill", "--", "cat", "doc.txt"}); code != 0 {
+		t.Fatalf("expected fail-open exec exit code 0, got %d; stderr=%s", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "warning: failed to open audit log") {
 		t.Errorf("expected fail-open warning on stderr, got: %s", stderr.String())
@@ -607,15 +597,14 @@ func TestCLI_SecretBrokerLifecycleAndIsolation(t *testing.T) {
 name: sec-demo
 version: 1.0.0
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: none
   workspace: none
   secrets:
     - GITHUB_TOKEN
     - EXTRA_KEY
-tools:
-  - name: check
-    command: ["echo", "ok"]
 `
 	if err := os.WriteFile(filepath.Join(skillDir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
@@ -643,11 +632,11 @@ tools:
 		t.Fatal("secret set leaked plaintext value")
 	}
 
-	// 2. Before grant, `skrun run` must NOT receive ungranted global secret.
+	// 2. Before grant, `skrun exec` must NOT receive ungranted global secret.
 	stdout.Reset()
 	stderr.Reset()
-	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
-		t.Fatalf("run before grant failed: %s", stderr.String())
+	if code := a.run(context.Background(), []string{"exec", "sec-demo", "--", "echo", "ok"}); code != 0 {
+		t.Fatalf("exec before grant failed: %s", stderr.String())
 	}
 	if len(backend.lastReq.Secrets) != 0 {
 		t.Fatalf("ungranted skill must not receive global secret, got %#v", backend.lastReq.Secrets)
@@ -666,8 +655,8 @@ tools:
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
-		t.Fatalf("run after grant failed: %s", stderr.String())
+	if code := a.run(context.Background(), []string{"exec", "sec-demo", "--", "echo", "ok"}); code != 0 {
+		t.Fatalf("exec after grant failed: %s", stderr.String())
 	}
 	want := map[string]string{
 		"GITHUB_TOKEN": rawTok,
@@ -698,8 +687,8 @@ tools:
 	if code := a.run(context.Background(), []string{"secret", "delete", "EXTRA_KEY", "--skill", "sec-demo"}); code != 0 {
 		t.Fatalf("secret delete --skill failed: %s", stderr.String())
 	}
-	if code := a.run(context.Background(), []string{"run", "sec-demo", "check"}); code != 0 {
-		t.Fatalf("run after revoke failed: %s", stderr.String())
+	if code := a.run(context.Background(), []string{"exec", "sec-demo", "--", "echo", "ok"}); code != 0 {
+		t.Fatalf("exec after revoke failed: %s", stderr.String())
 	}
 	if len(backend.lastReq.Secrets) != 0 {
 		t.Errorf("expected zero secrets after revoke+delete, got %#v", backend.lastReq.Secrets)
@@ -837,7 +826,7 @@ func writeCLITapSkill(t *testing.T, skillsDir, name, desc string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest := "name: " + name + "\nversion: 1.0.0\ndescription: " + desc + "\nimage: alpine:3.20\ntools:\n  - name: ping\n    command: [\"echo\", \"ok\"]\n"
+	manifest := "name: " + name + "\nversion: 1.0.0\ndescription: " + desc + "\nimage: alpine:3.20\nentrypoints:\n  - echo\n"
 	if err := os.WriteFile(filepath.Join(dir, registry.ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}

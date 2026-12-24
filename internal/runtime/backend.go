@@ -7,17 +7,17 @@ import (
 	"github.com/tohku/skrun/internal/spec"
 )
 
-// InvokeRequest encapsulates a single tool execution request.
-type InvokeRequest struct {
-	ToolName     string
-	Args         map[string]any
+// ExecRequest encapsulates a single whitelisted entrypoint execution request (ADR-0016).
+type ExecRequest struct {
+	Entrypoint   string
+	Args         []string
 	WorkspaceDir string
 	Secrets      map[string]string
 	Timeout      time.Duration
 }
 
-// InvokeResult captures structured output from a sandboxed tool execution.
-type InvokeResult struct {
+// ExecResult captures structured output from a sandboxed container execution.
+type ExecResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
@@ -46,6 +46,6 @@ type ManagedContainer struct {
 // (e.g., Docker/Podman local daemon, Remote daemon, or embedded Wasm/wazero).
 type RuntimeBackend interface {
 	HealthCheck(ctx context.Context) error
-	Invoke(ctx context.Context, skill *spec.SkillSpec, req InvokeRequest) (*InvokeResult, error)
+	Exec(ctx context.Context, skill *spec.SkillSpec, req ExecRequest) (*ExecResult, error)
 	Close() error
 }

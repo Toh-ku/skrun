@@ -58,9 +58,8 @@ func TestLoadPackageFromDir_RequiresNonEmptyWorkflow(t *testing.T) {
 	manifest := `
 name: minimal
 image: alpine:3.20
-tools:
-  - name: ping
-    command: ["echo", "pong"]
+entrypoints:
+  - echo
 `
 	if err := os.WriteFile(filepath.Join(dir, ManifestFilename), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
@@ -298,9 +297,8 @@ func TestManager_FullDocsSyncUpgradeCleanupAndExclusions(t *testing.T) {
 name: motion-kit
 version: 1.0.0
 image: alpine:3.20
-tools:
-  - name: render
-    command: ["echo", "ok"]
+entrypoints:
+  - om
 `)
 	writeTestFile("SKILL.md", "# Motion Kit\nRead references/director.md.\n")
 	writeTestFile("references/director.md", "# Director Guide\n")

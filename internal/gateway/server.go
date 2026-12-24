@@ -226,20 +226,17 @@ func (g *UnifiedServer) handleListTools(ctx context.Context, _ mcp.Request) (*mc
 		return nil, fmt.Errorf("list installed skills: %w", err)
 	}
 
-	tools := make([]*mcp.Tool, 0)
+	tools := make([]*mcp.Tool, 0, len(installed))
 	for _, item := range installed {
 		if item == nil || item.Package == nil || item.Package.Spec == nil {
 			continue
 		}
 		s := item.Package.Spec
-		for i := range s.Tools {
-			t := &s.Tools[i]
-			tools = append(tools, &mcp.Tool{
-				Name:        FormatToolName(s.Name, t.Name),
-				Description: formatToolDescription(s, t.Description),
-				InputSchema: BuildToolInputSchema(t),
-			})
-		}
+		tools = append(tools, &mcp.Tool{
+			Name:        FormatExecToolName(s.Name),
+			Description: formatExecToolDescription(s),
+			InputSchema: BuildExecToolInputSchema(s),
+		})
 	}
 
 	sort.Slice(tools, func(i, j int) bool {
@@ -255,10 +252,10 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 	}
 
 	skillName, toolName, ok := SplitToolName(params.Name)
-	if !ok {
+	if !ok || toolName != execToolName {
 		return nil, &jsonrpc.Error{
 			Code:    jsonrpc.CodeInvalidParams,
-			Message: fmt.Sprintf("invalid tool name %q: expected <skill>__<tool>", params.Name),
+			Message: fmt.Sprintf("invalid tool name %q: expected <skill>__%s", params.Name, execToolName),
 		}
 	}
 
@@ -282,7 +279,7 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 			Timestamp:  start.UTC(),
 			Caller:     caller,
 			SkillName:  skillName,
-			ToolName:   toolName,
+			ToolName:   execToolName,
 			ArgsJSON:   audit.SanitizeArgsJSON(string(params.Arguments), nil),
 			Status:     audit.StatusError,
 			ExitCode:   1,
@@ -293,7 +290,7 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 	}
 	secretVals := audit.SecretValues(secrets)
 
-	argsMap, decErr := decodeToolArguments(params.Arguments)
+	entrypoint, execArgs, argsMap, decErr := decodeExecArguments(params.Arguments)
 	if decErr != nil {
 		rawArgs := audit.SanitizeArgsJSON(string(params.Arguments), secretVals)
 		errText := audit.SanitizeText(decErr.Error(), secretVals, audit.MaxErrorBytes)
@@ -301,7 +298,7 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 			Timestamp:  start.UTC(),
 			Caller:     caller,
 			SkillName:  skillName,
-			ToolName:   toolName,
+			ToolName:   execToolName,
 			ArgsJSON:   rawArgs,
 			Status:     audit.StatusBlocked,
 			ExitCode:   1,
@@ -320,7 +317,7 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 			Timestamp:  start.UTC(),
 			Caller:     caller,
 			SkillName:  skillName,
-			ToolName:   toolName,
+			ToolName:   entrypoint,
 			ArgsJSON:   sanitizedArgs,
 			Status:     audit.StatusBlocked,
 			ExitCode:   1,
@@ -330,31 +327,24 @@ func (g *UnifiedServer) handleCallTool(ctx context.Context, caller string, req m
 		return toolErrorResult(errText), nil
 	}
 
-	return g.invokeCommandTool(ctx, caller, skill, toolName, argsMap, sanitizedArgs, effectiveWS, secrets, secretVals, start)
+	return g.invokeExecTool(ctx, caller, skill, entrypoint, execArgs, sanitizedArgs, effectiveWS, secrets, secretVals, start)
 }
 
-func (g *UnifiedServer) invokeCommandTool(
+func (g *UnifiedServer) invokeExecTool(
 	ctx context.Context,
 	caller string,
 	skill *spec.SkillSpec,
-	toolName string,
-	argsMap map[string]any,
+	entrypoint string,
+	execArgs []string,
 	sanitizedArgs string,
 	workspaceDir string,
 	secrets map[string]string,
 	secretVals []string,
 	start time.Time,
 ) (*mcp.CallToolResult, error) {
-	if _, exists := skill.FindTool(toolName); !exists {
-		return nil, &jsonrpc.Error{
-			Code:    jsonrpc.CodeInvalidParams,
-			Message: fmt.Sprintf("tool %q not found in skill %q", toolName, skill.Name),
-		}
-	}
-
-	res, err := g.backend.Invoke(ctx, skill, runtime.InvokeRequest{
-		ToolName:     toolName,
-		Args:         argsMap,
+	res, err := g.backend.Exec(ctx, skill, runtime.ExecRequest{
+		Entrypoint:   entrypoint,
+		Args:         execArgs,
 		WorkspaceDir: workspaceDir,
 		Secrets:      secrets,
 		Timeout:      g.effectiveCallTimeout(skill),
@@ -369,7 +359,7 @@ func (g *UnifiedServer) invokeCommandTool(
 			Timestamp:  start.UTC(),
 			Caller:     caller,
 			SkillName:  skill.Name,
-			ToolName:   toolName,
+			ToolName:   entrypoint,
 			ArgsJSON:   sanitizedArgs,
 			Status:     status,
 			ExitCode:   1,
@@ -390,14 +380,14 @@ func (g *UnifiedServer) invokeCommandTool(
 		status = audit.StatusError
 		errMsg = audit.SanitizeText(strings.TrimSpace(res.Stderr), secretVals, audit.MaxErrorBytes)
 		if errMsg == "" {
-			errMsg = fmt.Sprintf("tool exited with status %d", res.ExitCode)
+			errMsg = fmt.Sprintf("entrypoint %q exited with status %d", entrypoint, res.ExitCode)
 		}
 	}
 	g.recordAudit(ctx, audit.Record{
 		Timestamp:  start.UTC(),
 		Caller:     caller,
 		SkillName:  skill.Name,
-		ToolName:   toolName,
+		ToolName:   entrypoint,
 		ArgsJSON:   sanitizedArgs,
 		Status:     status,
 		ExitCode:   res.ExitCode,
@@ -567,12 +557,13 @@ func (g *UnifiedServer) resolveSecretsForSkill(ctx context.Context, skill *spec.
 	return resolved, nil
 }
 
-func formatToolDescription(skill *spec.SkillSpec, toolDesc string) string {
-	d := strings.TrimSpace(toolDesc)
+func formatExecToolDescription(skill *spec.SkillSpec) string {
+	eps := strings.Join(skill.Entrypoints, ", ")
+	d := strings.TrimSpace(skill.Description)
 	if d != "" {
-		return d
+		return fmt.Sprintf("%s (allowed entrypoints: %s; read skill://%s/SKILL.md for usage)", d, eps, skill.Name)
 	}
-	return fmt.Sprintf("Tool provided by skill %q.", skill.Name)
+	return fmt.Sprintf("Execute a whitelisted entrypoint (%s) inside skill %q.", eps, skill.Name)
 }
 
 func formatCommandOutput(stdout, stderr string, exitCode int) string {

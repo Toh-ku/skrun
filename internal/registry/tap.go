@@ -44,11 +44,12 @@ type TapUpdateResult struct {
 
 // TapSkillEntry represents a discoverable skill inside a cached remote Git Tap.
 type TapSkillEntry struct {
-	Tap         string `json:"tap"`
-	Name        string `json:"name"`
-	Version     string `json:"version,omitempty"`
-	Network     string `json:"network"`
-	Description string `json:"description,omitempty"`
+	Tap         string   `json:"tap"`
+	Name        string   `json:"name"`
+	Version     string   `json:"version,omitempty"`
+	Entrypoints []string `json:"entrypoints,omitempty"`
+	Network     string   `json:"network"`
+	Description string   `json:"description,omitempty"`
 }
 
 // TapOption configures a TapManager instance.
@@ -372,7 +373,7 @@ func (m *TapManager) Search(ctx context.Context, keyword string) ([]TapSkillEntr
 			}
 			s := pkg.Spec
 			if needle != "" {
-				haystack := strings.ToLower(t.Name + "/" + s.Name + " " + s.Description)
+				haystack := strings.ToLower(t.Name + "/" + s.Name + " " + s.Description + " " + strings.Join(s.Entrypoints, " "))
 				if !strings.Contains(haystack, needle) {
 					continue
 				}
@@ -381,6 +382,7 @@ func (m *TapManager) Search(ctx context.Context, keyword string) ([]TapSkillEntr
 				Tap:         t.Name,
 				Name:        s.Name,
 				Version:     s.Version,
+				Entrypoints: append([]string(nil), s.Entrypoints...),
 				Network:     string(s.Permissions.Network),
 				Description: s.Description,
 			})

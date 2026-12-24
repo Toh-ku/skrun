@@ -60,25 +60,24 @@ func TestDockerBackend_EgressAllowlistIsolatedNetworkAndProxyEnv(t *testing.T) {
 	)
 	defer backend.Close()
 
-	// 1. Command-mode skill with network: allowlist creates Internal=true network and injects HTTP_PROXY/HTTPS_PROXY.
+	// 1. Skill with network: allowlist creates Internal=true network and injects HTTP_PROXY/HTTPS_PROXY.
 	cmdSkill, err := spec.Parse([]byte(`
 name: api-tool
 image: alpine:3.20
+entrypoints:
+  - echo
 permissions:
   network: allowlist
   allowed_domains:
     - api.github.com
     - "*.githubusercontent.com"
-tools:
-  - name: fetch
-    command: ["echo", "ok"]
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := backend.Invoke(context.Background(), cmdSkill, InvokeRequest{ToolName: "fetch"}); err != nil {
-		t.Fatalf("Invoke allowlist command skill failed: %v", err)
+	if _, err := backend.Exec(context.Background(), cmdSkill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}}); err != nil {
+		t.Fatalf("Exec allowlist skill failed: %v", err)
 	}
 
 	fake.mu.Lock()
@@ -117,8 +116,8 @@ tools:
 
 	// 2. Updating allowed_domains changes sandbox fingerprint and recreates the warm-pool container.
 	cmdSkill.Permissions.AllowedDomains = []string{"api.github.com"}
-	if _, err := backend.Invoke(context.Background(), cmdSkill, InvokeRequest{ToolName: "fetch"}); err != nil {
-		t.Fatalf("Invoke after allowed_domains update failed: %v", err)
+	if _, err := backend.Exec(context.Background(), cmdSkill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}}); err != nil {
+		t.Fatalf("Exec after allowed_domains update failed: %v", err)
 	}
 	if fake.createSeq != 2 {
 		t.Errorf("expected container recreation on allowed_domains change, createSeq = %d, want 2", fake.createSeq)
@@ -129,12 +128,10 @@ func TestDockerBackend_EgressAllowlistFailClosedOnNetworkErrors(t *testing.T) {
 	skill, err := spec.Parse([]byte(`
 name: api-tool
 image: alpine:3.20
+entrypoints: ["echo"]
 permissions:
   network: allowlist
   allowed_domains: ["api.github.com"]
-tools:
-  - name: fetch
-    command: ["echo", "ok"]
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +143,7 @@ tools:
 		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false), withEgressProxyStarter(offlineEgressStarter()))
 		defer backend.Close()
 
-		_, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "fetch"})
+		_, err := backend.Exec(context.Background(), skill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}})
 		if err == nil || !strings.Contains(err.Error(), "refusing to fall back to unrestricted network") {
 			t.Fatalf("expected fail-closed error, got: %v", err)
 		}
@@ -162,7 +159,7 @@ tools:
 		backend := newDockerBackendWithClient(fake, WithOrphanCleanupOnStart(false), withEgressProxyStarter(offlineEgressStarter()))
 		defer backend.Close()
 
-		_, err := backend.Invoke(context.Background(), skill, InvokeRequest{ToolName: "fetch"})
+		_, err := backend.Exec(context.Background(), skill, ExecRequest{Entrypoint: "echo", Args: []string{"ok"}})
 		if err == nil || !strings.Contains(err.Error(), "not internal-only") {
 			t.Fatalf("expected non-internal network rejection, got: %v", err)
 		}

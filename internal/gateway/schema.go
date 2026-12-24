@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/tohku/skrun/internal/spec"
@@ -13,13 +12,14 @@ import (
 
 const (
 	toolNamespaceSep = "__"
+	execToolName     = "exec"
 	skillURIPrefix   = "skill://"
 	skillURISuffix   = "/SKILL.md"
 )
 
-// FormatToolName constructs the unified MCP tool identifier `<skill>__<tool>` per ADR-0002.
-func FormatToolName(skillName, toolName string) string {
-	return skillName + toolNamespaceSep + toolName
+// FormatExecToolName constructs the unified MCP tool identifier `<skill>__exec` per ADR-0016.
+func FormatExecToolName(skillName string) string {
+	return skillName + toolNamespaceSep + execToolName
 }
 
 // SplitToolName splits `<skill>__<tool>` into its skill name and tool name.
@@ -50,90 +50,63 @@ func ParseSkillWorkflowURI(uri string) (string, bool) {
 	return name, true
 }
 
-// BuildToolInputSchema converts a command-mode ToolSpec's inputs into a standard
-// JSON Schema (draft 2020-12) object suitable for MCP tools/list.
-func BuildToolInputSchema(tool *spec.ToolSpec) map[string]any {
-	props := make(map[string]any, len(tool.Inputs))
-	var required []string
-
-	names := make([]string, 0, len(tool.Inputs))
-	for k := range tool.Inputs {
-		names = append(names, k)
+// BuildExecToolInputSchema builds the unified JSON Schema (draft 2020-12) for
+// `<skill>__exec` per ADR-0016.
+func BuildExecToolInputSchema(skill *spec.SkillSpec) map[string]any {
+	entrypoints := make([]any, 0, len(skill.Entrypoints))
+	for _, ep := range skill.Entrypoints {
+		entrypoints = append(entrypoints, ep)
 	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		in := tool.Inputs[name]
-		prop := make(map[string]any)
-		switch in.Type {
-		case spec.InputInteger:
-			prop["type"] = "integer"
-		case spec.InputBoolean:
-			prop["type"] = "boolean"
-		case spec.InputFile:
-			prop["type"] = "string"
-		default:
-			prop["type"] = "string"
-		}
-
-		desc := strings.TrimSpace(in.Description)
-		if in.Type == spec.InputFile {
-			access := in.Access
-			if access == "" {
-				access = spec.WorkspaceReadOnly
-			}
-			hint := fmt.Sprintf("Relative file path inside workspace (access: %s).", access)
-			if desc == "" {
-				desc = hint
-			} else if !strings.Contains(strings.ToLower(desc), "relative") {
-				desc = desc + " " + hint
-			}
-		}
-		if desc != "" {
-			prop["description"] = desc
-		}
-		if in.Default != nil {
-			prop["default"] = in.Default
-		}
-
-		props[name] = prop
-		if in.Required {
-			required = append(required, name)
-		}
-	}
-
-	schema := map[string]any{
-		"type":                 "object",
-		"properties":           props,
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"entrypoint": map[string]any{
+				"type":        "string",
+				"enum":        entrypoints,
+				"description": fmt.Sprintf("Allowed binary entrypoint inside skill %q.", skill.Name),
+			},
+			"args": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "string",
+				},
+				"default":     []any{},
+				"description": "Raw argv arguments passed directly to the entrypoint (no shell evaluation; relative paths resolve under /workspace).",
+			},
+		},
+		"required":             []string{"entrypoint"},
 		"additionalProperties": false,
 	}
-	if len(required) > 0 {
-		schema["required"] = required
-	}
-	return schema
 }
 
-// decodeToolArguments unmarshals raw JSON tool arguments while preserving numeric
-// precision via json.Number (consumed directly by spec.ToolSpec.Resolve).
-func decodeToolArguments(raw json.RawMessage) (map[string]any, error) {
+type execToolArgs struct {
+	Entrypoint string   `json:"entrypoint"`
+	Args       []string `json:"args,omitempty"`
+}
+
+// decodeExecArguments strictly decodes and validates `<skill>__exec` JSON arguments.
+func decodeExecArguments(raw json.RawMessage) (entrypoint string, args []string, argsMap map[string]any, err error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return map[string]any{}, nil
+		return "", nil, map[string]any{}, errors.New("missing required parameter \"entrypoint\"")
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
+	dec.DisallowUnknownFields()
 
-	var parsed any
+	var parsed execToolArgs
 	if err := dec.Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("invalid tool arguments JSON: %w", err)
+		return "", nil, nil, fmt.Errorf("invalid exec arguments JSON: %w", err)
 	}
-	if parsed == nil {
-		return map[string]any{}, nil
+	if strings.TrimSpace(parsed.Entrypoint) == "" {
+		return "", nil, nil, errors.New("missing required parameter \"entrypoint\"")
 	}
-	obj, ok := parsed.(map[string]any)
-	if !ok {
-		return nil, errors.New("tool arguments must be a JSON object")
+
+	argsMap = map[string]any{
+		"entrypoint": parsed.Entrypoint,
 	}
-	return obj, nil
+	if len(parsed.Args) > 0 {
+		argsMap["args"] = parsed.Args
+	}
+	return parsed.Entrypoint, parsed.Args, argsMap, nil
 }
